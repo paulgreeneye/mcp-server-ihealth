@@ -2,11 +2,17 @@
 """F5 iHealth MCP Server - Provides tools for interacting with the F5 iHealth qkview-analyzer REST API."""
 
 import os
+import re
 import sys
 import json
+import html
 import base64
+import fnmatch
 import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from xml.etree import ElementTree
 import httpx
 from mcp.server.fastmcp import FastMCP
 
@@ -29,6 +35,16 @@ ACCEPT_HEADER = "application/vnd.f5.ihealth.api"
 
 # Token cache
 _token_cache = {"token": None, "expires_at": 0}
+
+# File reading limits
+LIST_TTL = 1800               # seconds a QKView file or command list stays in memory
+MAX_REPLY_BYTES = 1_500_000   # some MCP clients refuse replies over 4 MiB, and the SDK sends the text twice
+MAX_LINE_CHARS = 2000         # longer lines are shortened in search results
+SEARCH_SECONDS = 40           # a log search returns what it has after this long
+SEARCH_WORKERS = 8
+
+# File and command lists: (qkview_id, "files" or "commands") -> (fetched_at, [(name, id), ...])
+_list_cache = {}
 
 
 def get_credentials():
@@ -125,6 +141,223 @@ def format_response(data: dict) -> str:
             return f"Error: {data['error']}\nDetails: {data.get('details', 'No additional details')}"
         return json.dumps(data, indent=2, default=str)
     return str(data)
+
+
+# ============================================================================
+# QKView File and Command Helpers
+# ============================================================================
+
+class QKViewError(Exception):
+    """A file, a command output or a list could not be read from a QKView."""
+
+    def __init__(self, message: str, status_code: int = 0):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class BinaryFileError(QKViewError):
+    """The file is not text."""
+
+
+class FileTooLargeError(QKViewError):
+    """The file is larger than the caller allows."""
+
+
+def normalize_path(path: str) -> str:
+    """Reduce '/var/log/ltm', './var/log/ltm' and 'qkview/var/log/ltm' to 'var/log/ltm'."""
+    path = path.strip()
+    while path.startswith(("./", "/")):
+        path = path.removeprefix(".").removeprefix("/")
+    return path.removeprefix("qkview/")
+
+
+def natural_key(path: str) -> list:
+    """Sort key that puts ltm.2 before ltm.10."""
+    return [int(part) if index % 2 else part for index, part in enumerate(re.split(r"(\d+)", path))]
+
+
+def file_id_from_path(path: str) -> str:
+    """Build the iHealth file id: the URL-safe base64 of the path, without padding."""
+    return base64.urlsafe_b64encode(normalize_path(path).encode()).decode().rstrip("=")
+
+
+def parse_id_list(xml_text: str, tag: str) -> list:
+    """Return [(name, id), ...] from XML such as <files><file id="...">name</file></files>."""
+    try:
+        elements = [
+            (element.get("id"), "".join(element.itertext()))
+            for element in ElementTree.fromstring(xml_text).iter()
+            if element.tag.rsplit("}", 1)[-1] == tag
+        ]
+    except ElementTree.ParseError:
+        # One odd name must not hide the whole list
+        elements = [
+            (item_id, html.unescape(name))
+            for item_id, name in re.findall(rf'<{tag}\b[^>]*?\bid="([^"]+)"[^>]*>([^<]*)</{tag}>', xml_text)
+        ]
+    return [(name.strip(), item_id) for item_id, name in elements if item_id and name.strip()]
+
+
+def read_xml(endpoint: str) -> str:
+    """Request an endpoint that answers in XML and return the XML."""
+    result = make_api_request("GET", endpoint)
+    if "error" in result:
+        raise QKViewError(f"{result['error']} {result.get('details', '')}".strip())
+    if result.get("status") == "processing":
+        raise QKViewError(result["message"])
+    return result.get("xml_content") or result.get("content") or ""
+
+
+def get_id_list(qkview_id: str, kind: str) -> list:
+    """Return [(name, id), ...] of the "files" or "commands" of a QKView, from memory when it is recent."""
+    cached = _list_cache.get((qkview_id, kind))
+    if cached and time.time() - cached[0] < LIST_TTL:
+        return cached[1]
+    text = read_xml(f"/qkviews/{qkview_id}/{kind}")
+    entries = parse_id_list(text, kind.removesuffix("s"))
+    if not entries:
+        raise QKViewError(f"iHealth sent no list of {kind}. The reply starts with: {text[:200]!r}")
+    _list_cache[(qkview_id, kind)] = (time.time(), entries)
+    return entries
+
+
+def get_file_list(qkview_id: str) -> list:
+    """Return the files of a QKView as [(path, file_id), ...] in natural order."""
+    entries = [(normalize_path(path), file_id) for path, file_id in get_id_list(qkview_id, "files")]
+    return sorted(entries, key=lambda entry: natural_key(entry[0]))
+
+
+def command_key(name: str) -> str:
+    """Make 'tmsh list ltm rule' and 'list /ltm rule' compare as equal."""
+    return " ".join(name.lower().split()).removeprefix("tmsh ").replace(" /", " ")
+
+
+def find_command(qkview_id: str, name: str) -> tuple:
+    """Return (name, hash) of the command that was meant by its name, a unique part of the name, or its hash."""
+    entries = get_id_list(qkview_id, "commands")
+    wanted = command_key(name)
+    for matches in (
+        [entry for entry in entries if name.strip() in entry],
+        [entry for entry in entries if command_key(entry[0]) == wanted],
+        [entry for entry in entries if wanted in command_key(entry[0])],
+    ):
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            break
+    words = wanted.split()
+    similar = matches or [entry for entry in entries if words and words[-1] in command_key(entry[0])]
+    hint = "Did you mean:\n" + "\n".join(entry[0] for entry in similar[:20]) if similar else (
+        "Use list_available_commands to see the names.")
+    raise QKViewError(f"No single command in QKView {qkview_id} matches '{name}'. {hint}")
+
+
+def decode_command_output(encoded: str) -> str:
+    """iHealth sends command output as base64 without padding, with XML entities inside the text."""
+    data = "".join(encoded.split()).translate(str.maketrans("-_", "+/"))
+    return html.unescape(base64.b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace"))
+
+
+def select_files(entries: list, path_filter: str) -> list:
+    """Keep files whose path contains path_filter, or matches it as a glob if it has *, ? or [."""
+    wanted = normalize_path(path_filter).lower()
+    if any(char in wanted for char in "*?["):
+        return [entry for entry in entries if fnmatch.fnmatchcase(entry[0].lower(), wanted)]
+    return [entry for entry in entries if wanted in entry[0].lower()]
+
+
+def build_matcher(term: str, regex: bool, case_sensitive: bool = False):
+    """Return a function that tells whether a line contains the term."""
+    pattern = term if regex else re.escape(term)
+    return re.compile(pattern, 0 if case_sensitive else re.IGNORECASE).search
+
+
+def share_lines(results: list, max_lines: int) -> list:
+    """Pick up to max_lines found lines, so that one noisy file does not push out the others."""
+    waiting = sorted((item for item in results if item["lines"]), key=lambda item: len(item["lines"]))
+    quota = {}
+    for position, item in enumerate(waiting):
+        quota[item["path"]] = min(len(item["lines"]), max_lines // (len(waiting) - position))
+        max_lines -= quota[item["path"]]
+    return [line for item in results for line in item["lines"][:quota.get(item["path"], 0)]]
+
+
+def iter_file_lines(client: httpx.Client, token: str, qkview_id: str, file_id: str, stats: dict, max_bytes: int = 0):
+    """Stream one QKView file and yield its lines as text. stats["bytes"] holds the number of bytes read.
+
+    iHealth sends every file as application/octet-stream, so a binary file is recognised by its content.
+    """
+    url = f"{API_BASE_URL}/qkviews/{qkview_id}/files/{file_id}"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/octet-stream", "User-Agent": USER_AGENT}
+    for attempt in range(3):
+        with client.stream("GET", url, headers=headers) as response:
+            status = response.status_code
+            if status in (429, 502, 503, 504) and attempt < 2:
+                time.sleep(attempt + 1)
+                continue
+            if status == 202:
+                raise QKViewError("QKView is still being processed. Retry in 10 seconds.", status)
+            if status != 200:
+                raise QKViewError(f"API request failed: {status}", status)
+            if "text/html" in response.headers.get("content-type", ""):
+                raise QKViewError("iHealth sent an HTML page instead of the file")
+            size = int(response.headers.get("content-length") or 0)
+            if max_bytes and size > max_bytes:
+                raise FileTooLargeError(f"{size / 1_048_576:.0f} MB")
+            pending = b""
+            for chunk in response.iter_bytes():
+                if not stats["bytes"] and b"\0" in chunk[:8192]:
+                    raise BinaryFileError(f"{size} bytes" if size else "size unknown")
+                stats["bytes"] += len(chunk)
+                if max_bytes and stats["bytes"] > max_bytes:
+                    raise FileTooLargeError(f"over {max_bytes // 1_048_576} MB")
+                *lines, pending = (pending + chunk).split(b"\n")
+                for line in lines:
+                    yield line.decode("utf-8", "replace").rstrip("\r")
+            if pending:
+                yield pending.decode("utf-8", "replace").rstrip("\r")
+            return
+
+
+def collect_page(lines, matcher, start_line: int, max_lines: int) -> dict:
+    """Go through all lines and keep one page of them, or of those that match."""
+    page = {"total": 0, "matched": 0, "lines": [], "next_line": 0}
+    room = MAX_REPLY_BYTES
+    for number, line in enumerate(lines, 1):
+        page["total"] = number
+        if matcher and not matcher(line):
+            continue
+        page["matched"] += 1
+        if number < start_line or page["next_line"]:
+            continue
+        text = f"{number}:{line}" if matcher else line
+        room -= len(text.encode()) + 1
+        if len(page["lines"]) >= max_lines or room < 0:
+            page["next_line"] = number
+            continue
+        page["lines"].append(text)
+    return page
+
+
+def format_page(title: str, page: dict, search: str) -> str:
+    """Put a summary line in front of a page of lines."""
+    head = f"{title}{page['total']} lines"
+    if search:
+        head += f", {page['matched']} match '{search}'"
+    head += f", {len(page['lines'])} shown."
+    if page["next_line"]:
+        head += f" Next page: start_line={page['next_line']}."
+    return "\n".join([head] + page["lines"])
+
+
+def read_file_page(name: str, qkview_id: str, file_id: str, search: str, regex: bool, start_line: int, max_lines: int) -> str:
+    """Read a file to its end and return one page of its lines, or of the lines that match."""
+    matcher = build_matcher(search, regex) if search else None
+    stats = {"bytes": 0}
+    token = get_auth_token()
+    with httpx.Client(timeout=120.0, follow_redirects=True) as client:
+        page = collect_page(iter_file_lines(client, token, qkview_id, file_id, stats), matcher, start_line, max_lines)
+    return format_page(f"{name}: {stats['bytes']} bytes, ", page, search)
 
 
 # ============================================================================
@@ -268,25 +501,61 @@ def get_diagnostics_misses(qkview_id: str = "") -> str:
 # ============================================================================
 
 @mcp.tool()
-def list_qkview_files(qkview_id: str = "") -> str:
-    """List all files contained within a QKView, referenced by hash."""
+def list_qkview_files(qkview_id: str = "", path_filter: str = "", limit: int = 500, include_hashes: bool = False) -> str:
+    """List the files in a QKView, one path per line. Pass a path to get_qkview_file as file_path.
+
+    path_filter keeps paths that contain it, such as 'var/log/audit', or match it as a glob, such as '*.conf'.
+    A QKView holds tens of thousands of files, so set path_filter or raise limit to see more than the first ones.
+    include_hashes=true adds the file hash after each path."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
-    logger.info(f"Listing files for QKView: {qkview_id}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/files")
-    return format_response(result)
+    logger.info(f"Listing files for QKView: {qkview_id}, filter: {path_filter}")
+    try:
+        entries = get_file_list(qkview_id)
+    except (QKViewError, ValueError) as e:
+        return f"Error: {str(e)}"
+    selected = select_files(entries, path_filter)
+    shown = selected[:max(limit, 0)]
+    head = f"{len(entries)} files in QKView {qkview_id}, {len(selected)} match '{path_filter}', {len(shown)} shown."
+    if len(shown) < len(selected):
+        head += " Narrow path_filter or raise limit to see the rest."
+    return "\n".join([head] + [f"{path}\t{file_id}" if include_hashes else path for path, file_id in shown])
 
 
 @mcp.tool()
-def get_qkview_file(qkview_id: str = "", file_hash: str = "") -> str:
-    """Download a specific file from a QKView by its hash. Use 'qkview' as file_hash to get the original file."""
+def get_qkview_file(qkview_id: str = "", file_hash: str = "", file_path: str = "", search: str = "", regex: bool = False, start_line: int = 1, max_lines: int = 500) -> str:
+    """Read a text file from a QKView by file_path, such as 'var/log/audit.1', or by file_hash.
+
+    Returns a summary line, then up to max_lines lines starting at start_line. With search, returns only the lines
+    that contain it, each with its line number; regex=true treats search as a regular expression. Case is ignored.
+    For a binary file only the size is returned."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
-    if not file_hash:
-        return "Error: file_hash parameter is required"
-    logger.info(f"Getting file {file_hash} from QKView: {qkview_id}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/files/{file_hash}", accept_type="application/octet-stream")
-    return format_response(result)
+    if not file_hash and not file_path:
+        return "Error: file_path or file_hash parameter is required"
+    name = normalize_path(file_path) or file_hash
+    logger.info(f"Getting file {name} from QKView: {qkview_id}")
+    try:
+        try:
+            return read_file_page(name, qkview_id, file_hash or file_id_from_path(name), search, regex, start_line, max_lines)
+        except QKViewError as e:
+            if e.status_code != 404 or file_hash:
+                raise
+            # The id built from the path is unknown: look the path up in the file list
+            entries = get_file_list(qkview_id)
+            file_id = dict(entries).get(name)
+            if not file_id:
+                similar = [path for path, _ in select_files(entries, name)][:10]
+                hint = "Similar paths:\n" + "\n".join(similar) if similar else "Use list_qkview_files to find the path."
+                return f"Error: {name} is not in QKView {qkview_id}. {hint}"
+            return read_file_page(name, qkview_id, file_id, search, regex, start_line, max_lines)
+    except BinaryFileError as e:
+        return f"{name}: binary file, {str(e)}. The content is not shown."
+    except re.error as e:
+        return f"Error: search is not a valid regular expression: {str(e)}"
+    except (QKViewError, ValueError, httpx.HTTPError) as e:
+        logger.error(f"Failed to read {name}: {str(e)}")
+        return f"Error: {name}: {str(e)}"
 
 
 @mcp.tool()
@@ -314,15 +583,31 @@ def list_available_commands(qkview_id: str = "") -> str:
 
 
 @mcp.tool()
-def get_command_output(qkview_id: str = "", command_name: str = "") -> str:
-    """Get the output of a specific tmsh command captured in the QKView."""
+def get_command_output(qkview_id: str = "", command_name: str = "", search: str = "", regex: bool = False, start_line: int = 1, max_lines: int = 500) -> str:
+    """Read the output of a command captured in a QKView, such as 'ps aux' or 'list ltm rule', as text.
+
+    command_name is a name from list_available_commands, a part of it that fits one command only, or a command hash.
+    Returns a summary line, then up to max_lines lines starting at start_line. With search, returns only the lines
+    that contain it, each with its line number; regex=true treats search as a regular expression. Case is ignored."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
     if not command_name:
         return "Error: command_name parameter is required"
     logger.info(f"Getting command output for {command_name} from QKView: {qkview_id}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/commands/{command_name}")
-    return format_response(result)
+    try:
+        matcher = build_matcher(search, regex) if search else None
+        name, command_id = find_command(qkview_id, command_name)
+        root = ElementTree.fromstring(read_xml(f"/qkviews/{qkview_id}/commands/{command_id}"))
+        output = "\n".join(decode_command_output(element.text or "") for element in root.iter("output"))
+    except re.error as e:
+        return f"Error: search is not a valid regular expression: {str(e)}"
+    except ElementTree.ParseError:
+        return f"Error: {command_name}: iHealth sent something other than a command output"
+    except (QKViewError, ValueError) as e:
+        return f"Error: {str(e)}"
+    if not output.strip():
+        return f"{name}: no output in this QKView."
+    return format_page(f"{name}: ", collect_page(output.rstrip("\n").split("\n"), matcher, start_line, max_lines), search)
 
 
 # ============================================================================
@@ -385,22 +670,117 @@ def get_license_info(qkview_id: str = "", slot_number: str = "0") -> str:
 
 @mcp.tool()
 def get_api_info() -> str:
-    """Get F5 iHealth API version and operating parameters."""
+    """Check the F5 iHealth API: address, reply type with the API version, token lifetime and number of QKViews.
+
+    iHealth has no version or status endpoint, so this is read from a request for the list of QKViews."""
     logger.info("Getting API info")
-    result = make_api_request("GET", "/")
-    return format_response(result)
+    try:
+        token = get_auth_token()
+        headers = {"Authorization": f"Bearer {token}", "Accept": ACCEPT_HEADER, "User-Agent": USER_AGENT}
+        started = time.monotonic()
+        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+            response = client.get(f"{API_BASE_URL}/qkviews", headers=headers)
+        elapsed = time.monotonic() - started
+    except (ValueError, httpx.HTTPError) as e:
+        return f"Error: {str(e)}"
+    if response.status_code != 200:
+        return f"Error: API request failed: {response.status_code}"
+    return format_response({
+        "api_base_url": API_BASE_URL,
+        "requested_type": ACCEPT_HEADER,
+        "reply_type": response.headers.get("content-type", ""),
+        "response_seconds": round(elapsed, 2),
+        "token_valid_minutes": int((_token_cache["expires_at"] - time.time()) / 60),
+        "qkviews_in_account": len(re.findall(r"<id>", response.text)),
+    })
 
 
 @mcp.tool()
-def search_qkview_logs(qkview_id: str = "", search_term: str = "") -> str:
-    """Search through log files in a QKView for a specific term."""
+def search_qkview_logs(qkview_id: str = "", search_term: str = "", path_filter: str = "var/log/", regex: bool = False, case_sensitive: bool = False, max_matches: int = 500, max_file_mb: int = 20) -> str:
+    """Search the log files of a QKView and return matching lines as path:line_number:text, with counts per file.
+
+    path_filter picks the files: a part of the path, such as 'var/log/audit', or a glob, such as 'var/log/tmm*'.
+    regex=true treats search_term as a regular expression, such as 'Dec 14 17:4[89].*icrd_child'.
+    Counts cover every match even when only max_matches lines are shown. Files over max_file_mb are skipped and
+    named in the reply; so are files that were not reached in time, so narrow path_filter if any are."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
     if not search_term:
         return "Error: search_term parameter is required"
-    logger.info(f"Searching logs in QKView {qkview_id} for: {search_term}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/logs?search={search_term}")
-    return format_response(result)
+    logger.info(f"Searching files '{path_filter}' in QKView {qkview_id} for: {search_term}")
+    try:
+        matcher = build_matcher(search_term, regex, case_sensitive)
+        # The API has no working log search, so the files are downloaded and searched here
+        entries = select_files(get_file_list(qkview_id), path_filter)
+        token = get_auth_token()
+    except re.error as e:
+        return f"Error: search_term is not a valid regular expression: {str(e)}"
+    except (QKViewError, ValueError) as e:
+        return f"Error: {str(e)}"
+    if not entries:
+        return f"Error: no file in QKView {qkview_id} matches path_filter '{path_filter}'"
+
+    stop = threading.Event()
+
+    def scan(client, path, file_id):
+        found = {"path": path, "bytes": 0, "count": 0, "lines": [], "problem": ""}
+        try:
+            lines = iter_file_lines(client, token, qkview_id, file_id, found, max_file_mb * 1_048_576)
+            for number, line in enumerate(lines, 1):
+                if stop.is_set():
+                    found["problem"] = "stopped by the time limit"
+                    break
+                if matcher(line):
+                    found["count"] += 1
+                    if len(found["lines"]) < max_matches:
+                        extra = len(line) - MAX_LINE_CHARS
+                        text = f"{line[:MAX_LINE_CHARS]}...[+{extra} characters]" if extra > 0 else line
+                        found["lines"].append(f"{path}:{number}:{text}")
+        except BinaryFileError:
+            found["problem"] = "binary"
+        except FileTooLargeError as e:
+            found["problem"] = f"{str(e)}, limit is max_file_mb={max_file_mb}"
+        except (QKViewError, httpx.HTTPError) as e:
+            found["problem"] = str(e) or type(e).__name__
+        return found
+
+    with httpx.Client(timeout=20.0, follow_redirects=True) as client, ThreadPoolExecutor(SEARCH_WORKERS) as pool:
+        # iHealth cuts logs at 100 MB and marks them _truncated: leave those for last
+        order = sorted(entries, key=lambda entry: entry[0].endswith("_truncated"))
+        started = {path: pool.submit(scan, client, path, file_id) for path, file_id in order}
+        wait(started.values(), timeout=SEARCH_SECONDS)
+        stop.set()
+        for future in started.values():
+            future.cancel()
+
+    futures = [(path, started[path]) for path, _ in entries]
+    results = [future.result() for _, future in futures if not future.cancelled()]
+    problems = [f"{item['path']}: {item['problem']}" for item in results if item["problem"] not in ("", "binary")]
+    problems += [f"{path}: not reached in time" for path, future in futures if future.cancelled()]
+    total = sum(item["count"] for item in results)
+
+    shown, room = [], MAX_REPLY_BYTES
+    for line in share_lines(results, max_matches):
+        room -= len(line.encode()) + 1
+        if room < 0:
+            break
+        shown.append(line)
+
+    searched = sum(1 for item in results if not item["problem"])
+    binary = sum(1 for item in results if item["problem"] == "binary")
+    size = sum(item["bytes"] for item in results) / 1_048_576
+    report = [f"{total} lines match '{search_term}', {len(shown)} shown. "
+              f"Searched {searched} of {len(entries)} files matching '{path_filter}' ({size:.1f} MB), "
+              f"skipped {binary} binary."]
+    if len(shown) < total:
+        report.append("Narrow the search or raise max_matches to see the rest.")
+    report += [f"  {item['count']} in {item['path']}" for item in results if item["count"]]
+    if problems:
+        report.append(f"Not fully searched ({len(problems)}):")
+        report += [f"  {problem}" for problem in problems[:60]]
+        if len(problems) > 60:
+            report.append(f"  and {len(problems) - 60} more")
+    return "\n".join(report + [""] + shown)
 
 
 @mcp.tool()
