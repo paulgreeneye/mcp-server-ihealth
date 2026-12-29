@@ -30,7 +30,7 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 - **update_qkview_metadata** - Update description, visibility, and case numbers
 
 ### QKView Diagnostics
-- **get_qkview_diagnostics** - List issues found or passed checks, filtered by importance or text, or show one diagnostic in full
+- **get_qkview_diagnostics** - List issues found or passed checks, filtered by importance or text, as a short list or with full details, and mark those whose vulnerable configuration is absent
 - **download_diagnostics_report** - Save the diagnostics report to disk as PDF or CSV
 
 ### QKView Files
@@ -120,6 +120,8 @@ Once configured, you can ask Claude to interact with F5 iHealth:
 ### Get Diagnostics
 > "Show the critical and high diagnostics of QKView 12345678"
 
+> "Explain all critical diagnostics of QKView 12345678 with the evidence"
+
 > "Save the diagnostics of QKView 12345678 as PDF"
 
 ### Check System Info
@@ -180,6 +182,14 @@ To see detailed logs, run the server in a terminal (stop it with Ctrl+C):
 
 ```bash
 .venv/bin/python server.py 2> debug.log
+```
+
+### Tests
+
+The tests need no network, no credentials and no extra packages:
+
+```bash
+.venv/bin/python -m unittest discover -s tests
 ```
 
 ## Security Notes

@@ -576,6 +576,9 @@ def update_qkview_metadata(qkview_id: str = "", description: str = "", visible_i
 
 IMPORTANCE_LEVELS = ("critical", "high", "medium", "low", "info")
 
+# The API has no field for this. iHealth only says it in the evidence text, and only for some diagnostics
+CONFIG_ABSENT = re.compile(r"\bvulnerable configuration\b.*\bis not currently present on this system\b", re.DOTALL)
+
 
 def as_list(value, key: str) -> list:
     """Return the items of an iHealth list, which comes as [...], {key: [...]}, {key: {...}} or null."""
@@ -584,6 +587,21 @@ def as_list(value, key: str) -> list:
     if isinstance(value, dict):
         return [value]
     return value or []
+
+
+def split_names(text: str) -> list:
+    """Return the parts of a comma-separated text, without spaces around them and without empty parts."""
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def config_state(output) -> str:
+    """Return 'absent' if iHealth says that the vulnerable configuration is not on the system, or '' if it says nothing."""
+    return "absent" if any(CONFIG_ABSENT.search(str(text)) for text in output or []) else ""
+
+
+def full_diagnostic(record: dict) -> dict:
+    """Return everything known about a diagnostic. The article URLs already hold the article numbers."""
+    return without_empty({key: value for key, value in record.items() if key != "articles"})
 
 
 def read_diagnostics(qkview_id: str, diagnostic_set: str) -> list:
@@ -600,6 +618,7 @@ def read_diagnostics(qkview_id: str, diagnostic_set: str) -> list:
         records.append({
             "name": item.get("name") or results.get("h_name") or "",
             "importance": str((item.get("run_data") or {}).get("h_importance") or "").lower(),
+            "vulnerable_config": config_state(item.get("output")),
             "header": results.get("h_header") or "",
             "summary": results.get("h_summary") or "",
             "action": results.get("h_action") or "",
@@ -614,14 +633,19 @@ def read_diagnostics(qkview_id: str, diagnostic_set: str) -> list:
 
 
 @mcp.tool(annotations=READS)
-def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "hit", importance: str = "", search: str = "", name: str = "", limit: int = 50, offset: int = 0) -> str:
-    """List the diagnostics of a QKView, the most important first, or show one of them in full.
+def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "hit", importance: str = "", search: str = "", name: str = "", details: bool = False, limit: int = 50, offset: int = 0) -> str:
+    """List the diagnostics of a QKView, the most important first, or show some of them in full.
 
     diagnostic_set is 'hit' for issues that were found or 'miss' for checks that passed.
     importance keeps some levels: critical, high, medium, low or info, separated by commas, such as 'critical,high'.
     search keeps diagnostics with this text in the name, header, summary, F5 article or CVE. Case is ignored.
-    The list has the name, importance, header, F5 articles and CVEs. For the summary, recommended action, fixed versions
-    and evidence from the QKView pass the name of one diagnostic, such as 'D000161728'; then the filters are ignored.
+    The list has the name, importance, header, F5 articles and CVEs. details=true adds the summary, recommended action,
+    fixed versions and evidence from the QKView to every diagnostic that is listed. Use it with importance to read many
+    at once, instead of one call for each.
+    name shows certain diagnostics in full, separated by commas, such as 'D000161728,H709036'; then the filters are
+    ignored, and names that were not found are in not_found.
+    vulnerable_config is 'absent' if iHealth says that the vulnerable configuration is not on this system. The installed
+    version is still affected. Without this field iHealth did not say, so do not take it as present.
     by_importance counts all matches, and next_offset is there if limit cut the list."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
@@ -629,7 +653,7 @@ def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "hit", imp
         return "Error: qkview_id must be a number"
     if diagnostic_set not in ("hit", "miss"):
         return "Error: diagnostic_set must be 'hit' or 'miss'"
-    levels = [level.strip().lower() for level in importance.split(",") if level.strip()]
+    levels = [level.lower() for level in split_names(importance)]
     if any(level not in IMPORTANCE_LEVELS for level in levels):
         return f"Error: importance must be one or more of {', '.join(IMPORTANCE_LEVELS)}, separated by commas"
     if limit < 1 or offset < 0:
@@ -640,13 +664,20 @@ def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "hit", imp
     except (QKViewError, ValueError) as e:
         return f"Error: {str(e)}"
 
-    if name.strip():
-        found = [record for record in records if record["name"].lower() == name.strip().lower()]
+    names = split_names(name)
+    if names:
+        wanted_names = {item.lower() for item in names}
+        found = [record for record in records if record["name"].lower() in wanted_names]
+        known = {record["name"].lower() for record in found}
+        missing = [item for item in names if item.lower() not in known]
+        other = "miss" if diagnostic_set == "hit" else "hit"
+        hint = f"Try diagnostic_set='{other}', or search for a part of the name."
         if not found:
-            other = "miss" if diagnostic_set == "hit" else "hit"
-            return (f"Error: No diagnostic '{name}' in the '{diagnostic_set}' set. Try diagnostic_set='{other}', "
-                    f"or search for a part of its name.")
-        return format_response(without_empty({key: value for key, value in found[0].items() if key != "articles"}))
+            return f"Error: No diagnostic '{', '.join(missing)}' in the '{diagnostic_set}' set. {hint}"
+        reply = {"diagnostic_set": diagnostic_set, "diagnostics": [full_diagnostic(record) for record in found]}
+        if missing:
+            reply.update({"not_found": missing, "hint": hint})
+        return format_response(reply)
 
     if levels:
         records = [record for record in records if record["importance"] in levels]
@@ -664,9 +695,10 @@ def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "hit", imp
         "total": len(records),
         "by_importance": {level: count for level, count in counts.items() if count},
         "diagnostics": [
-            without_empty({
+            full_diagnostic(record) if details else without_empty({
                 "name": record["name"],
                 "importance": record["importance"],
+                "vulnerable_config": record["vulnerable_config"],
                 "header": record["header"],
                 "articles": ", ".join(record["articles"]),
                 "cves": ", ".join(record["cves"]),
