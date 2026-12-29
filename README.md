@@ -51,7 +51,7 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 
 ### Utilities
 - **get_api_info** - Get API version and parameters
-- **search_qkview_logs** - Search log files for specific terms
+- **search_qkview_logs** - Search several log files at once for a text or a regular expression, with context lines
 - **validate_credentials** - Verify API credentials are working
 
 ## Prerequisites
@@ -129,6 +129,8 @@ Once configured, you can ask Claude to interact with F5 iHealth:
 
 ### Search Logs
 > "Search for 'error' in the logs of QKView 12345678"
+
+> "Find 'TCL error' in the audit and ltm logs of QKView 12345678, with 3 lines around each match"
 
 ### Show Graphs
 > "Show the CPU and throughput graphs of QKView 12345678 for the last 7 days"

@@ -76,6 +76,81 @@ class FindFileTest(unittest.TestCase):
         self.assertIsNone(server.find_file([("a.10_transformed", "y")], "a.1"))
 
 
+class SelectFilesTest(unittest.TestCase):
+    ENTRIES = [("var/log/audit", "1"), ("var/log/ltm.1", "2"), ("var/log/apm", "3")]
+
+    def paths(self, path_filter):
+        return [path for path, _ in server.select_files(self.ENTRIES, path_filter)]
+
+    def test_filters(self):
+        self.assertEqual(self.paths(""), ["var/log/audit", "var/log/ltm.1", "var/log/apm"])
+        self.assertEqual(self.paths("/var/log/AUDIT"), ["var/log/audit"])
+        self.assertEqual(self.paths("var/log/ltm*, audit"), ["var/log/audit", "var/log/ltm.1"])
+
+    def test_sizes(self):
+        self.assertEqual(server.parse_file_sizes('<files><file size="7" id="a">x</file><file id="b">y</file></files>'), {"a": 7})
+
+
+class CollectPageTest(unittest.TestCase):
+    LINES = ["a", "b", "HIT", "c", "HIT", "d", "e", "f", "HIT"]
+
+    def page(self, start_line=1, max_lines=100, context=1):
+        return server.collect_page(self.LINES, server.build_matcher("hit", False), start_line, max_lines, context)
+
+    def test_overlaps_are_merged(self):
+        page = self.page()
+        self.assertEqual(page["lines"], ["2-b", "3:HIT", "4-c", "5:HIT", "6-d", "--", "8-f", "9:HIT"])
+        self.assertEqual((page["total"], page["matched"], page["shown"]), (9, 3, 7))
+
+    def test_pages_join_without_gaps(self):
+        lines, start = [], 1
+        while start:
+            page = self.page(start, 2)
+            lines += [line for line in page["lines"] if line != "--"]
+            start = page["next_line"]
+        self.assertEqual(lines, ["2-b", "3:HIT", "4-c", "5:HIT", "6-d", "8-f", "9:HIT"])
+
+    def test_without_search(self):
+        page = server.collect_page(self.LINES, None, 2, 2, 3)
+        self.assertEqual((page["lines"], page["next_line"], page["total"]), (["b", "HIT"], 4, 9))
+
+
+class SearchTest(unittest.TestCase):
+    FILES = {"var/log/audit": ["x", "HIT 1", "y", "z", "HIT 2", "w"], "var/log/ltm": ["HIT 3"]}
+    SIZES = {"var/log/audit": 100, "var/log/ltm": 10}
+
+    def search(self, **arguments):
+        self.order = []
+
+        def lines(client, token, qkview_id, file_id, stats, max_bytes=0):
+            self.order.append(file_id)
+            yield from self.FILES[file_id]
+
+        with patch.object(server, "get_file_list", return_value=[(path, path) for path in self.FILES]), \
+                patch.object(server, "get_auth_token", return_value="token"), \
+                patch.object(server, "SEARCH_WORKERS", 1), \
+                patch.dict(server._file_sizes, {"1": self.SIZES}), \
+                patch.object(server, "iter_file_lines", lines):
+            return server.search_qkview_logs("1", "hit", **arguments)
+
+    def test_small_files_first(self):
+        reply = self.search()
+        self.assertEqual(self.order, ["var/log/ltm", "var/log/audit"])
+        self.assertIn("3 lines match 'hit', 3 shown. Searched 2 of 2 files", reply)
+        self.assertTrue(reply.endswith("\n\nvar/log/audit:2:HIT 1\nvar/log/audit:5:HIT 2\nvar/log/ltm:1:HIT 3"))
+
+    def test_context(self):
+        reply = self.search(path_filter="audit", context=1)
+        self.assertTrue(reply.endswith(
+            "\n\nvar/log/audit-1-x\nvar/log/audit:2:HIT 1\nvar/log/audit-3-y\n"
+            "var/log/audit-4-z\nvar/log/audit:5:HIT 2\nvar/log/audit-6-w"))
+
+    def test_max_matches_counts_matches_only(self):
+        reply = self.search(path_filter="audit", context=1, max_matches=1)
+        self.assertIn("2 lines match 'hit', 1 shown.", reply)
+        self.assertTrue(reply.endswith("audit-1-x\nvar/log/audit:2:HIT 1\nvar/log/audit-3-y"))
+
+
 class SchemaTest(unittest.TestCase):
     def test_qkview_id_is_required(self):
         tools = [tool for tool in asyncio.run(server.mcp.list_tools()) if "qkview_id" in tool.inputSchema["properties"]]

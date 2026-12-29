@@ -15,6 +15,7 @@ import fnmatch
 import logging
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from urllib.parse import urlencode
@@ -63,10 +64,14 @@ MAX_REPLY_BYTES = 1_500_000   # some MCP clients refuse replies over 4 MiB, and 
 MAX_LINE_CHARS = 2000         # longer lines are shortened in search results
 SEARCH_SECONDS = 40           # a log search returns what it has after this long
 SEARCH_WORKERS = 8
+MAX_CONTEXT = 50              # lines of context around a match
 DOWNLOAD_WORKERS = 4
 
 # File and command lists: (qkview_id, "files" or "commands") -> (fetched_at, [(name, id), ...])
 _list_cache = {}
+
+# File sizes from the same reply as the file list: qkview_id -> {file_id: bytes}
+_file_sizes = {}
 
 
 def get_credentials():
@@ -220,6 +225,16 @@ def parse_id_list(xml_text: str, tag: str) -> list:
     return [(name.strip(), item_id) for item_id, name in elements if item_id and name.strip()]
 
 
+def parse_file_sizes(xml_text: str) -> dict:
+    """Return {file_id: bytes} from the attributes of the file list."""
+    sizes = {}
+    for attributes in re.findall(r"<file\b([^>]*)>", xml_text):
+        values = dict(re.findall(r'(\w+)="([^"]*)"', attributes))
+        if values.get("size", "").isdigit():
+            sizes[values.get("id")] = int(values["size"])
+    return sizes
+
+
 def read_xml(endpoint: str) -> str:
     """Request an endpoint that answers in XML and return the XML."""
     result = make_api_request("GET", endpoint)
@@ -239,6 +254,8 @@ def get_id_list(qkview_id: str, kind: str) -> list:
     entries = parse_id_list(text, kind.removesuffix("s"))
     if not entries:
         raise QKViewError(f"iHealth sent no list of {kind}. The reply starts with: {text[:200]!r}")
+    if kind == "files":
+        _file_sizes[qkview_id] = parse_file_sizes(text)
     _list_cache[(qkview_id, kind)] = (time.time(), entries)
     return entries
 
@@ -280,12 +297,23 @@ def decode_command_output(encoded: str) -> str:
     return html.unescape(base64.b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace"))
 
 
+def split_names(text: str) -> list:
+    """Return the parts of a comma-separated text, without spaces around them and without empty parts."""
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
 def select_files(entries: list, path_filter: str) -> list:
-    """Keep files whose path contains path_filter, or matches it as a glob if it has *, ? or [."""
-    wanted = normalize_path(path_filter).lower()
-    if any(char in wanted for char in "*?["):
-        return [entry for entry in entries if fnmatch.fnmatchcase(entry[0].lower(), wanted)]
-    return [entry for entry in entries if wanted in entry[0].lower()]
+    """Keep files whose path contains one of the comma-separated filters, or matches it as a glob if it has *, ? or [."""
+    wanted = [normalize_path(part).lower() for part in split_names(path_filter)]
+    if not wanted:
+        return entries
+
+    def fits(path):
+        return any(
+            fnmatch.fnmatchcase(path, part) if any(char in part for char in "*?[") else part in path for part in wanted
+        )
+
+    return [entry for entry in entries if fits(entry[0].lower())]
 
 
 def build_matcher(term: str, regex: bool, case_sensitive: bool = False):
@@ -294,14 +322,52 @@ def build_matcher(term: str, regex: bool, case_sensitive: bool = False):
     return re.compile(pattern, 0 if case_sensitive else re.IGNORECASE).search
 
 
-def share_lines(results: list, max_lines: int) -> list:
-    """Pick up to max_lines found lines, so that one noisy file does not push out the others."""
-    waiting = sorted((item for item in results if item["lines"]), key=lambda item: len(item["lines"]))
+def with_context(lines, matcher, context: int, counts: dict):
+    """Yield (number, line, matched) for each matching line and for the context lines around it, each line once.
+
+    counts["total"] and counts["matched"] are kept up to date."""
+    before, after = deque(maxlen=context), 0
+    for number, line in enumerate(lines, 1):
+        counts["total"] = number
+        if matcher(line):
+            counts["matched"] += 1
+            for earlier in before:
+                yield (*earlier, False)
+            before.clear()
+            yield number, line, True
+            after = context
+        elif after:
+            after -= 1
+            yield number, line, False
+        else:
+            before.append((number, line))
+
+
+def keep_matches(found: list, max_matches: int, context: int) -> list:
+    """Cut the lines of one file after max_matches matches, but keep the context after the last of them."""
+    numbers = [number for number, _, matched in found if matched]
+    if len(numbers) <= max_matches:
+        return found
+    if max_matches < 1:
+        return []
+    last = numbers[max_matches - 1] + context
+    return [item for item in found if item[0] <= last]
+
+
+def share_lines(results: list, max_matches: int, context: int = 0) -> list:
+    """Pick up to max_matches matches, so that one noisy file does not push out the others.
+
+    Returns (path, number, text, matched), with the context lines of the matches that were picked."""
+    kept = {item["path"]: sum(matched for _, _, matched in item["lines"]) for item in results if item["lines"]}
     quota = {}
-    for position, item in enumerate(waiting):
-        quota[item["path"]] = min(len(item["lines"]), max_lines // (len(waiting) - position))
-        max_lines -= quota[item["path"]]
-    return [line for item in results for line in item["lines"][:quota.get(item["path"], 0)]]
+    for position, (path, count) in enumerate(sorted(kept.items(), key=lambda entry: entry[1])):
+        quota[path] = min(count, max_matches // (len(kept) - position))
+        max_matches -= quota[path]
+    return [
+        (item["path"], *line)
+        for item in results if item["lines"]
+        for line in keep_matches(item["lines"], quota[item["path"]], context)
+    ]
 
 
 def iter_file_lines(client: httpx.Client, token: str, qkview_id: str, file_id: str, stats: dict, max_bytes: int = 0):
@@ -405,23 +471,24 @@ def missing_file_message(entries: list, name: str, qkview_id: str) -> str:
     return f"Error: {name} is not in QKView {qkview_id}. {hint}"
 
 
-def collect_page(lines, matcher, start_line: int, max_lines: int) -> dict:
-    """Go through all lines and keep one page of them, or of those that match."""
-    page = {"total": 0, "matched": 0, "lines": [], "next_line": 0}
+def collect_page(lines, matcher, start_line: int, max_lines: int, context: int = 0) -> dict:
+    """Go through all lines and keep one page of them, or of those that match with the context lines around them."""
+    page = {"total": 0, "matched": 0, "shown": 0, "lines": [], "next_line": 0}
     room = MAX_REPLY_BYTES
-    for number, line in enumerate(lines, 1):
-        page["total"] = number
-        if matcher and not matcher(line):
-            continue
-        page["matched"] += 1
+    previous = 0
+    for number, line, matched in with_context(lines, matcher or (lambda line: True), context if matcher else 0, page):
         if number < start_line or page["next_line"]:
             continue
-        text = f"{number}:{line}" if matcher else line
-        room -= len(text.encode()) + 1
-        if len(page["lines"]) >= max_lines or room < 0:
+        text = f"{number}{':' if matched else '-'}{line}" if matcher else line
+        room -= len(text.encode()) + 4
+        if page["shown"] >= max_lines or room < 0:
             page["next_line"] = number
             continue
+        if context and matcher and previous and number > previous + 1:
+            page["lines"].append("--")
         page["lines"].append(text)
+        page["shown"] += 1
+        previous = number
     return page
 
 
@@ -430,19 +497,20 @@ def format_page(title: str, page: dict, search: str) -> str:
     head = f"{title}{page['total']} lines"
     if search:
         head += f", {page['matched']} match '{search}'"
-    head += f", {len(page['lines'])} shown."
+    head += f", {page['shown']} shown."
     if page["next_line"]:
         head += f" Next page: start_line={page['next_line']}."
     return "\n".join([head] + page["lines"])
 
 
-def read_file_page(name: str, qkview_id: str, file_id: str, search: str, regex: bool, start_line: int, max_lines: int) -> str:
+def read_file_page(name: str, qkview_id: str, file_id: str, search: str, regex: bool, start_line: int, max_lines: int, context: int = 0) -> str:
     """Read a file to its end and return one page of its lines, or of the lines that match."""
     matcher = build_matcher(search, regex) if search else None
     stats = {"bytes": 0}
     token = get_auth_token()
     with httpx.Client(timeout=120.0, follow_redirects=True) as client:
-        page = collect_page(iter_file_lines(client, token, qkview_id, file_id, stats), matcher, start_line, max_lines)
+        lines = iter_file_lines(client, token, qkview_id, file_id, stats)
+        page = collect_page(lines, matcher, start_line, max_lines, context)
     return format_page(f"{name}: {stats['bytes']} bytes, ", page, search)
 
 
@@ -600,11 +668,6 @@ def as_list(value, key: str) -> list:
     return value or []
 
 
-def split_names(text: str) -> list:
-    """Return the parts of a comma-separated text, without spaces around them and without empty parts."""
-    return [part.strip() for part in text.split(",") if part.strip()]
-
-
 def config_state(output) -> str:
     """Return 'absent' if iHealth says that the vulnerable configuration is not on the system, or '' if it says nothing."""
     return "absent" if any(CONFIG_ABSENT.search(str(text)) for text in output or []) else ""
@@ -752,6 +815,7 @@ def list_qkview_files(qkview_id: str, path_filter: str = "", limit: int = 500, i
     """List the files in a QKView, one path per line. Pass a path to get_qkview_file as file_path.
 
     path_filter keeps paths that contain it, such as 'var/log/audit', or match it as a glob, such as '*.conf'.
+    Separate several filters with commas.
     A QKView holds tens of thousands of files, so set path_filter or raise limit to see more than the first ones.
     include_hashes=true adds the file hash after each path."""
     if not qkview_id:
@@ -770,22 +834,26 @@ def list_qkview_files(qkview_id: str, path_filter: str = "", limit: int = 500, i
 
 
 @mcp.tool(annotations=READS)
-def get_qkview_file(qkview_id: str, file_hash: str = "", file_path: str = "", search: str = "", regex: bool = False, start_line: int = 1, max_lines: int = 500) -> str:
+def get_qkview_file(qkview_id: str, file_hash: str = "", file_path: str = "", search: str = "", regex: bool = False, start_line: int = 1, max_lines: int = 500, context: int = 0) -> str:
     """Read a text file from a QKView by file_path, such as 'var/log/audit.1', or by file_hash.
 
     Returns a summary line, then up to max_lines lines starting at start_line. With search, returns only the lines
     that contain it, each with its line number; regex=true treats search as a regular expression. Case is ignored.
+    context adds that many lines before and after each match, as '12-text' where a match is '12:text'. They count as
+    lines, and '--' stands between separate places.
     For a binary file only the size is returned. iHealth stores most rotated logs as 'audit.4_transformed'; 'audit.4'
     opens that file too, and the reply has the real name. To search several files use search_qkview_logs."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
     if not file_hash and not file_path:
         return "Error: file_path or file_hash parameter is required"
+    if not 0 <= context <= MAX_CONTEXT:
+        return f"Error: context must be from 0 to {MAX_CONTEXT}"
     name = normalize_path(file_path) or file_hash
     logger.info(f"Getting file {name} from QKView: {qkview_id}")
     try:
         try:
-            return read_file_page(name, qkview_id, file_hash or file_id_from_path(name), search, regex, start_line, max_lines)
+            return read_file_page(name, qkview_id, file_hash or file_id_from_path(name), search, regex, start_line, max_lines, context)
         except QKViewError as e:
             if e.status_code != 404 or file_hash:
                 raise
@@ -795,7 +863,7 @@ def get_qkview_file(qkview_id: str, file_hash: str = "", file_path: str = "", se
             if not found:
                 return missing_file_message(entries, name, qkview_id)
             name, file_id = found
-            return read_file_page(name, qkview_id, file_id, search, regex, start_line, max_lines)
+            return read_file_page(name, qkview_id, file_id, search, regex, start_line, max_lines, context)
     except BinaryFileError as e:
         return f"{name}: binary file, {str(e)}. The content is not shown."
     except re.error as e:
@@ -1266,17 +1334,22 @@ def get_api_info() -> str:
 
 
 @mcp.tool(annotations=READS)
-def search_qkview_logs(qkview_id: str, search_term: str = "", path_filter: str = "var/log/", regex: bool = False, case_sensitive: bool = False, max_matches: int = 500, max_file_mb: int = 20) -> str:
+def search_qkview_logs(qkview_id: str, search_term: str = "", path_filter: str = "var/log/", regex: bool = False, case_sensitive: bool = False, max_matches: int = 500, max_file_mb: int = 100, context: int = 0) -> str:
     """Search the log files of a QKView and return matching lines as path:line_number:text, with counts per file.
 
     path_filter picks the files: a part of the path, such as 'var/log/audit', or a glob, such as 'var/log/tmm*'.
+    Separate several with commas, such as 'var/log/audit,var/log/ltm'. To look for several texts at once, use one regex.
     regex=true treats search_term as a regular expression, such as 'Dec 14 17:4[89].*icrd_child'.
-    Counts cover every match even when only max_matches lines are shown. Files over max_file_mb are skipped and
-    named in the reply; so are files that were not reached in time, so narrow path_filter if any are."""
+    context adds that many lines before and after each match, as path-line_number-text, with '--' between separate places.
+    Counts cover every match even when only max_matches of them are shown. Small files are searched first. The reply
+    names the files that are over max_file_mb or were not finished in time. The large logs under var/log/ do not all
+    fit into the time limit, so search the named files again with a narrower path_filter."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
     if not search_term:
         return "Error: search_term parameter is required"
+    if not 0 <= context <= MAX_CONTEXT:
+        return f"Error: context must be from 0 to {MAX_CONTEXT}"
     logger.info(f"Searching files '{path_filter}' in QKView {qkview_id} for: {search_term}")
     try:
         matcher = build_matcher(search_term, regex, case_sensitive)
@@ -1293,19 +1366,26 @@ def search_qkview_logs(qkview_id: str, search_term: str = "", path_filter: str =
     stop = threading.Event()
 
     def scan(client, path, file_id):
-        found = {"path": path, "bytes": 0, "count": 0, "lines": [], "problem": ""}
-        try:
-            lines = iter_file_lines(client, token, qkview_id, file_id, found, max_file_mb * 1_048_576)
-            for number, line in enumerate(lines, 1):
+        found = {"path": path, "bytes": 0, "total": 0, "matched": 0, "lines": [], "problem": ""}
+
+        def until_stopped(lines):
+            for line in lines:
                 if stop.is_set():
                     found["problem"] = "stopped by the time limit"
-                    break
-                if matcher(line):
-                    found["count"] += 1
-                    if len(found["lines"]) < max_matches:
-                        extra = len(line) - MAX_LINE_CHARS
-                        text = f"{line[:MAX_LINE_CHARS]}...[+{extra} characters]" if extra > 0 else line
-                        found["lines"].append(f"{path}:{number}:{text}")
+                    return
+                yield line
+
+        try:
+            lines = iter_file_lines(client, token, qkview_id, file_id, found, max_file_mb * 1_048_576)
+            last = 0
+            for number, line, matched in with_context(until_stopped(lines), matcher, context, found):
+                if found["matched"] <= max_matches:
+                    last = number if matched else last
+                elif number > last + context:
+                    continue
+                extra = len(line) - MAX_LINE_CHARS
+                text = f"{line[:MAX_LINE_CHARS]}...[+{extra} characters]" if extra > 0 else line
+                found["lines"].append((number, text, matched))
         except BinaryFileError:
             found["problem"] = "binary"
         except FileTooLargeError as e:
@@ -1315,8 +1395,9 @@ def search_qkview_logs(qkview_id: str, search_term: str = "", path_filter: str =
         return found
 
     with httpx.Client(timeout=20.0, follow_redirects=True) as client, ThreadPoolExecutor(SEARCH_WORKERS) as pool:
-        # iHealth cuts logs at 100 MB and marks them _truncated: leave those for last
-        order = sorted(entries, key=lambda entry: entry[0].endswith("_truncated"))
+        # Small files first, so that the time limit leaves out as few files as possible
+        sizes = _file_sizes.get(qkview_id, {})
+        order = sorted(entries, key=lambda entry: sizes.get(entry[1], 0))
         started = {path: pool.submit(scan, client, path, file_id) for path, file_id in order}
         wait(started.values(), timeout=SEARCH_SECONDS)
         stop.set()
@@ -1327,24 +1408,30 @@ def search_qkview_logs(qkview_id: str, search_term: str = "", path_filter: str =
     results = [future.result() for _, future in futures if not future.cancelled()]
     problems = [f"{item['path']}: {item['problem']}" for item in results if item["problem"] not in ("", "binary")]
     problems += [f"{path}: not reached in time" for path, future in futures if future.cancelled()]
-    total = sum(item["count"] for item in results)
+    total = sum(item["matched"] for item in results)
 
-    shown, room = [], MAX_REPLY_BYTES
-    for line in share_lines(results, max_matches):
-        room -= len(line.encode()) + 1
+    shown, matches_shown, room, previous = [], 0, MAX_REPLY_BYTES, None
+    for path, number, text, matched in share_lines(results, max_matches, context):
+        mark = ":" if matched else "-"
+        line = f"{path}{mark}{number}{mark}{text}"
+        room -= len(line.encode()) + 4
         if room < 0:
             break
+        if context and previous and previous != (path, number - 1):
+            shown.append("--")
         shown.append(line)
+        matches_shown += matched
+        previous = (path, number)
 
     searched = sum(1 for item in results if not item["problem"])
     binary = sum(1 for item in results if item["problem"] == "binary")
     size = sum(item["bytes"] for item in results) / 1_048_576
-    report = [f"{total} lines match '{search_term}', {len(shown)} shown. "
+    report = [f"{total} lines match '{search_term}', {matches_shown} shown. "
               f"Searched {searched} of {len(entries)} files matching '{path_filter}' ({size:.1f} MB), "
               f"skipped {binary} binary."]
-    if len(shown) < total:
+    if matches_shown < total:
         report.append("Narrow the search or raise max_matches to see the rest.")
-    report += [f"  {item['count']} in {item['path']}" for item in results if item["count"]]
+    report += [f"  {item['matched']} in {item['path']}" for item in results if item["matched"]]
     if problems:
         report.append(f"Not fully searched ({len(problems)}):")
         report += [f"  {problem}" for problem in problems[:60]]
