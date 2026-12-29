@@ -38,6 +38,13 @@ logger = logging.getLogger("f5-ihealth-mcp")
 # Initialize MCP server
 mcp = FastMCP("F5 iHealth MCP Server")
 
+# What a tool may do, as a hint for the MCP client. Without it a client has to assume that a tool can destroy data
+READS = ToolAnnotations(readOnlyHint=True)
+SAVES_FILES = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True)  # new local files only
+UPLOADS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False)
+OVERWRITES = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
+DELETES = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True)
+
 # API Configuration
 TOKEN_URL = "https://identity.account.f5.com/oauth2/ausp95ykc80HOU7SQ357/v1/token"
 API_BASE_URL = "https://ihealth2-api.f5.com/qkview-analyzer/api"
@@ -432,7 +439,7 @@ def read_file_page(name: str, qkview_id: str, file_id: str, search: str, regex: 
 # QKView Collection Management Tools
 # ============================================================================
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def list_qkviews(search: str = "", hostname: str = "", serial_number: str = "", platform: str = "", version: str = "", f5_support_case: str = "", description: str = "", file_name: str = "", max_age_days: float = 0, include_hidden: bool = False, limit: int = 0, offset: int = 0) -> str:
     """List the QKView IDs in your iHealth account, newest first. Without parameters, all of them.
 
@@ -470,7 +477,7 @@ def list_qkviews(search: str = "", hostname: str = "", serial_number: str = "", 
     return format_response({"count": len(ids), "qkview_ids": ids})
 
 
-@mcp.tool()
+@mcp.tool(annotations=UPLOADS)
 def upload_qkview(file_path: str = "", description: str = "", visible_in_gui: str = "true", f5_support_case: str = "", share_with_case_owner: str = "false") -> str:
     """Upload a QKView file to iHealth for analysis. The file must be in ~/Downloads or in F5_IHEALTH_QKVIEW_DIR."""
     if not file_path:
@@ -501,7 +508,7 @@ def upload_qkview(file_path: str = "", description: str = "", visible_in_gui: st
         return f"Error uploading QKView: {str(e)}"
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
+@mcp.tool(annotations=DELETES)
 def delete_qkview(qkview_id: str = "") -> str:
     """Delete a specific QKView from your iHealth account by its ID."""
     if not qkview_id:
@@ -511,7 +518,7 @@ def delete_qkview(qkview_id: str = "") -> str:
     return format_response(result)
 
 
-@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
+@mcp.tool(annotations=DELETES)
 def delete_all_qkviews(confirm_count: int = -1) -> str:
     """Delete ALL QKViews from your iHealth account. This cannot be undone.
 
@@ -532,7 +539,7 @@ def delete_all_qkviews(confirm_count: int = -1) -> str:
 # QKView Metadata Tools
 # ============================================================================
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def get_qkview_metadata(qkview_id: str = "") -> str:
     """Get metadata for a specific QKView including serial number, timestamps, and case info."""
     if not qkview_id:
@@ -542,7 +549,7 @@ def get_qkview_metadata(qkview_id: str = "") -> str:
     return format_response(result)
 
 
-@mcp.tool()
+@mcp.tool(annotations=OVERWRITES)
 def update_qkview_metadata(qkview_id: str = "", description: str = "", visible_in_gui: str = "", f5_support_case: str = "", non_f5_case: str = "") -> str:
     """Update metadata for a specific QKView such as description, visibility, and case numbers."""
     if not qkview_id:
@@ -567,7 +574,7 @@ def update_qkview_metadata(qkview_id: str = "", description: str = "", visible_i
 # QKView Diagnostics Tools
 # ============================================================================
 
-@mcp.tool()
+@mcp.tool(annotations=SAVES_FILES)
 def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "", output_format: str = "json") -> str:
     """Get diagnostics for a QKView. Set diagnostic_set to 'hit' for issues found or 'miss' for passed checks. A PDF is saved to disk."""
     if not qkview_id:
@@ -592,7 +599,7 @@ def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "", output
     return format_response(result)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def get_diagnostics_hits(qkview_id: str = "") -> str:
     """Get only the diagnostic hits (issues found) for a QKView."""
     if not qkview_id:
@@ -602,7 +609,7 @@ def get_diagnostics_hits(qkview_id: str = "") -> str:
     return format_response(result)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def get_diagnostics_misses(qkview_id: str = "") -> str:
     """Get only the diagnostic misses (passed checks) for a QKView."""
     if not qkview_id:
@@ -616,7 +623,7 @@ def get_diagnostics_misses(qkview_id: str = "") -> str:
 # QKView Files Tools
 # ============================================================================
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def list_qkview_files(qkview_id: str = "", path_filter: str = "", limit: int = 500, include_hashes: bool = False) -> str:
     """List the files in a QKView, one path per line. Pass a path to get_qkview_file as file_path.
 
@@ -638,7 +645,7 @@ def list_qkview_files(qkview_id: str = "", path_filter: str = "", limit: int = 5
     return "\n".join([head] + [f"{path}\t{file_id}" if include_hashes else path for path, file_id in shown])
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def get_qkview_file(qkview_id: str = "", file_hash: str = "", file_path: str = "", search: str = "", regex: bool = False, start_line: int = 1, max_lines: int = 500) -> str:
     """Read a text file from a QKView by file_path, such as 'var/log/audit.1', or by file_hash.
 
@@ -672,7 +679,7 @@ def get_qkview_file(qkview_id: str = "", file_hash: str = "", file_path: str = "
         return f"Error: {name}: {str(e)}"
 
 
-@mcp.tool()
+@mcp.tool(annotations=SAVES_FILES)
 def download_qkview_file(qkview_id: str = "", file_path: str = "", max_files: int = 50) -> str:
     """Save files from a QKView to disk, uncompressed, for analysis with local tools such as grep.
 
@@ -719,7 +726,7 @@ def download_qkview_file(qkview_id: str = "", file_path: str = "", max_files: in
     return "\n".join([f"Saved {saved} of {len(results)} files."] + results)
 
 
-@mcp.tool()
+@mcp.tool(annotations=SAVES_FILES)
 def download_original_qkview(qkview_id: str = "") -> str:
     """Save the original QKView file to ~/Downloads or to F5_IHEALTH_QKVIEW_DIR."""
     if not qkview_id:
@@ -734,7 +741,7 @@ def download_original_qkview(qkview_id: str = "") -> str:
 # QKView Command Output Tools
 # ============================================================================
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def list_available_commands(qkview_id: str = "") -> str:
     """List available tmsh commands that can be retrieved from a QKView."""
     if not qkview_id:
@@ -744,7 +751,7 @@ def list_available_commands(qkview_id: str = "") -> str:
     return format_response(result)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def get_command_output(qkview_id: str = "", command_name: str = "", search: str = "", regex: bool = False, start_line: int = 1, max_lines: int = 500) -> str:
     """Read the output of a command captured in a QKView, such as 'ps aux' or 'list ltm rule', as text.
 
@@ -985,7 +992,7 @@ def build_overview(qkview_id: str, overview: dict, metadata: dict, commands: dic
     })
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def get_qkview_overview(qkview_id: str = "") -> str:
     """Get the main facts about the system in a QKView, like the Status page of the iHealth website. Start here.
 
@@ -1059,7 +1066,7 @@ def fetch_graph(qkview_id: str, name: str, timespan: str) -> tuple:
     return path, ""
 
 
-@mcp.tool(structured_output=False)
+@mcp.tool(annotations=SAVES_FILES, structured_output=False)
 def get_qkview_graphs(qkview_id: str = "", graphs: str = MAIN_GRAPHS, timespan: str = "30_days"):
     """Show performance graphs of a QKView as images, and save them as PNG files for the user to open.
 
@@ -1104,7 +1111,7 @@ def get_qkview_graphs(qkview_id: str = "", graphs: str = MAIN_GRAPHS, timespan: 
 # Utility Tools
 # ============================================================================
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def get_api_info() -> str:
     """Check the F5 iHealth API: address, reply type with the API version, token lifetime and number of QKViews.
 
@@ -1131,7 +1138,7 @@ def get_api_info() -> str:
     })
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def search_qkview_logs(qkview_id: str = "", search_term: str = "", path_filter: str = "var/log/", regex: bool = False, case_sensitive: bool = False, max_matches: int = 500, max_file_mb: int = 20) -> str:
     """Search the log files of a QKView and return matching lines as path:line_number:text, with counts per file.
 
@@ -1219,7 +1226,7 @@ def search_qkview_logs(qkview_id: str = "", search_term: str = "", path_filter: 
     return "\n".join(report + [""] + shown)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READS)
 def validate_credentials() -> str:
     """Validate that the F5 iHealth API credentials are configured and working."""
     try:
