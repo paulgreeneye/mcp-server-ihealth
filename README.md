@@ -10,6 +10,7 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 > - Original QKViews and PDF diagnostics are saved to disk, and uploads are limited to one folder
 > - `download_qkview_file` saves single files from a QKView to disk
 > - `delete_all_qkviews` needs a confirmation
+> - `list_qkviews` has filters and paging
 > - `get_qkview_overview` replaces the five `/bigip` tools (`get_bigip_info`, `get_bigip_slot_info`, `get_hardware_info`, `get_software_info`, `get_license_info`), because iHealth answers 404 to all `/bigip` requests
 >
 > The original repository has no license, so this fork does not add one. Rights to the original code remain with its author.
@@ -17,7 +18,7 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 ## Features
 
 ### QKView Collection Management
-- **list_qkviews** - List all QKView IDs in your account
+- **list_qkviews** - List QKView IDs in your account, all or filtered by hostname, serial number, platform, version, support case, description, file name, age or free text
 - **upload_qkview** - Upload a new QKView file for analysis
 - **delete_qkview** - Delete a specific QKView by ID
 - **delete_all_qkviews** - Delete all QKViews (needs the current number of QKViews as confirmation)
@@ -106,6 +107,8 @@ Once configured, you can ask Claude to interact with F5 iHealth:
 
 ### List QKViews
 > "Show me all my QKViews in iHealth"
+
+> "Which QKViews belong to support case 01234567?"
 
 ### Upload a QKView
 > "Upload the QKView file at /path/to/qkview.tar.gz to iHealth"

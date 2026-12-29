@@ -8,6 +8,7 @@ import gzip
 import zlib
 import shutil
 import json
+import math
 import html
 import base64
 import fnmatch
@@ -16,6 +17,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
+from urllib.parse import urlencode
 from xml.etree import ElementTree
 import httpx
 from dotenv import load_dotenv
@@ -431,11 +433,41 @@ def read_file_page(name: str, qkview_id: str, file_id: str, search: str, regex: 
 # ============================================================================
 
 @mcp.tool()
-def list_qkviews() -> str:
-    """List all QKView IDs in your iHealth account collection."""
-    logger.info("Listing all QKViews")
-    result = make_api_request("GET", "/qkviews")
-    return format_response(result)
+def list_qkviews(search: str = "", hostname: str = "", serial_number: str = "", platform: str = "", version: str = "", f5_support_case: str = "", description: str = "", file_name: str = "", max_age_days: float = 0, include_hidden: bool = False, limit: int = 0, offset: int = 0) -> str:
+    """List the QKView IDs in your iHealth account, newest first. Without parameters, all of them.
+
+    Filters can be combined, and a QKView must match all of them.
+    Any part of the text: search (hostname, description, version, platform ID, case, serial number and other fields at
+    once), description.
+    Start of the text: hostname. To find a name by its middle or end, use search.
+    Exact value only: serial_number (chassis or appliance), platform (platform ID such as Z100, not a name), version
+    (such as 17.5.1.6), f5_support_case, file_name.
+    max_age_days counts from the upload, not from the day the QKView was generated. include_hidden adds QKViews that are
+    hidden in the iHealth website.
+    limit and offset page through the result. Use get_qkview_overview to see what a QKView contains."""
+    if max_age_days < 0 or limit < 0 or offset < 0:
+        return "Error: max_age_days, limit and offset must not be negative"
+    filters = {
+        "search": search.strip(),
+        "hostname": hostname.strip(),
+        "serial_number": serial_number.strip(),
+        "platform": platform.strip(),
+        "appliance_version": version.strip(),
+        "case": f5_support_case.strip(),
+        "description": description.strip(),
+        "original_file_name": file_name.strip(),
+        "max_age_in_seconds": math.ceil(max_age_days * 86400),
+        "include_hidden": "true" if include_hidden else "",
+        "limit": limit,
+        "offset": offset,
+    }
+    query = urlencode({name: value for name, value in filters.items() if value})
+    logger.info(f"Listing QKViews, filters: {query or 'none'}")
+    try:
+        ids = read_json("/qkviews" + (f"?{query}" if query else "")).get("id") or []
+    except (QKViewError, ValueError) as e:
+        return f"Error: {str(e)}"
+    return format_response({"count": len(ids), "qkview_ids": ids})
 
 
 @mcp.tool()
