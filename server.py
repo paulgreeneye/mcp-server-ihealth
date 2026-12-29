@@ -12,9 +12,15 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from pathlib import Path
 from xml.etree import ElementTree
 import httpx
+from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+
+# Read credentials from the .env file next to this script. Variables that are already set win.
+load_dotenv(Path(__file__).resolve().with_name(".env"))
 
 # Configure logging to stderr
 logging.basicConfig(
@@ -32,6 +38,9 @@ TOKEN_URL = "https://identity.account.f5.com/oauth2/ausp95ykc80HOU7SQ357/v1/toke
 API_BASE_URL = "https://ihealth2-api.f5.com/qkview-analyzer/api"
 USER_AGENT = "F5iHealthMCPServer/1.0"
 ACCEPT_HEADER = "application/vnd.f5.ihealth.api"
+
+# The only folder that files are uploaded from and saved to
+QKVIEW_DIR = Path(os.environ.get("F5_IHEALTH_QKVIEW_DIR") or "~/Downloads").expanduser().resolve()
 
 # Token cache
 _token_cache = {"token": None, "expires_at": 0}
@@ -52,7 +61,7 @@ def get_credentials():
     client_id = os.environ.get("F5_IHEALTH_CLIENT_ID", "")
     client_secret = os.environ.get("F5_IHEALTH_CLIENT_SECRET", "")
     if not client_id or not client_secret:
-        raise ValueError("F5_IHEALTH_CLIENT_ID and F5_IHEALTH_CLIENT_SECRET environment variables are required")
+        raise ValueError("F5_IHEALTH_CLIENT_ID and F5_IHEALTH_CLIENT_SECRET must be set in .env or in the environment")
     return client_id, client_secret
 
 
@@ -319,6 +328,34 @@ def iter_file_lines(client: httpx.Client, token: str, qkview_id: str, file_id: s
             return
 
 
+def save_to_disk(endpoint: str, accept_type: str, file_name: str) -> str:
+    """Stream an API reply into a new file in QKVIEW_DIR. An existing file is never overwritten."""
+    target = QKVIEW_DIR / file_name
+    if target.exists():
+        return f"Error: File already exists: {target}"
+    partial = target.with_name(f".{file_name}.{os.getpid()}.part")
+    try:
+        headers = {"Authorization": f"Bearer {get_auth_token()}", "Accept": accept_type, "User-Agent": USER_AGENT}
+        with httpx.Client(timeout=120.0, follow_redirects=True) as client:
+            with client.stream("GET", f"{API_BASE_URL}{endpoint}", headers=headers) as response:
+                if response.status_code == 202:
+                    return "iHealth is still preparing the file. Retry in 10 seconds."
+                if response.status_code != 200:
+                    return f"Error: API request failed: {response.status_code}"
+                if "text/html" in response.headers.get("content-type", ""):
+                    return "Error: iHealth sent an HTML page instead of the file"
+                with open(partial, "xb") as f:
+                    for chunk in response.iter_bytes():
+                        f.write(chunk)
+        size = partial.stat().st_size
+        partial.rename(target)
+        return f"Saved {size} bytes to {target}"
+    except (ValueError, OSError, httpx.HTTPError) as e:
+        return f"Error saving {file_name}: {str(e)}"
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def collect_page(lines, matcher, start_line: int, max_lines: int) -> dict:
     """Go through all lines and keep one page of them, or of those that match."""
     page = {"total": 0, "matched": 0, "lines": [], "next_line": 0}
@@ -374,11 +411,15 @@ def list_qkviews() -> str:
 
 @mcp.tool()
 def upload_qkview(file_path: str = "", description: str = "", visible_in_gui: str = "true", f5_support_case: str = "", share_with_case_owner: str = "false") -> str:
-    """Upload a QKView file to iHealth for analysis."""
+    """Upload a QKView file to iHealth for analysis. The file must be in ~/Downloads or in F5_IHEALTH_QKVIEW_DIR."""
     if not file_path:
         return "Error: file_path parameter is required"
-    if not os.path.exists(file_path):
-        return f"Error: File not found: {file_path}"
+    path = (QKVIEW_DIR / Path(file_path).expanduser()).resolve()
+    if not path.is_relative_to(QKVIEW_DIR):
+        return f"Error: Files can be uploaded only from {QKVIEW_DIR}"
+    if not path.is_file():
+        return f"Error: File not found: {path}"
+    file_path = str(path)
     logger.info(f"Uploading QKView from: {file_path}")
     try:
         with open(file_path, "rb") as f:
@@ -399,7 +440,7 @@ def upload_qkview(file_path: str = "", description: str = "", visible_in_gui: st
         return f"Error uploading QKView: {str(e)}"
 
 
-@mcp.tool()
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
 def delete_qkview(qkview_id: str = "") -> str:
     """Delete a specific QKView from your iHealth account by its ID."""
     if not qkview_id:
@@ -409,10 +450,19 @@ def delete_qkview(qkview_id: str = "") -> str:
     return format_response(result)
 
 
-@mcp.tool()
-def delete_all_qkviews() -> str:
-    """Delete ALL QKViews from your iHealth account. Use with extreme caution."""
-    logger.warning("Deleting ALL QKViews from account")
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
+def delete_all_qkviews(confirm_count: int = -1) -> str:
+    """Delete ALL QKViews from your iHealth account. This cannot be undone.
+
+    Call it without confirm_count first: nothing is deleted and the number of QKViews is returned.
+    Tell the user that number, and pass it as confirm_count only after the user has agreed."""
+    try:
+        count = len(re.findall(r"<id>", read_xml("/qkviews")))
+    except (QKViewError, ValueError, httpx.HTTPError) as e:
+        return f"Error: Nothing was deleted, the QKViews could not be counted: {str(e)}"
+    if confirm_count != count:
+        return f"Nothing was deleted. The account has {count} QKViews. Ask the user, then call again with confirm_count={count}."
+    logger.warning(f"Deleting ALL {count} QKViews from account")
     result = make_api_request("DELETE", "/qkviews")
     return format_response(result)
 
@@ -458,7 +508,7 @@ def update_qkview_metadata(qkview_id: str = "", description: str = "", visible_i
 
 @mcp.tool()
 def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "", output_format: str = "json") -> str:
-    """Get diagnostics for a QKView. Set diagnostic_set to 'hit' for issues found or 'miss' for passed checks."""
+    """Get diagnostics for a QKView. Set diagnostic_set to 'hit' for issues found or 'miss' for passed checks. A PDF is saved to disk."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
     endpoint = f"/qkviews/{qkview_id}/diagnostics"
@@ -472,6 +522,11 @@ def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "", output
     }
     accept_type = format_map.get(output_format.lower(), "application/vnd.f5.ihealth.api+json")
     logger.info(f"Getting diagnostics for QKView: {qkview_id}, set: {diagnostic_set}, format: {output_format}")
+    if output_format.lower() == "pdf":
+        if not qkview_id.isdigit():
+            return "Error: qkview_id must be a number"
+        suffix = f"-{diagnostic_set}" if diagnostic_set in ["hit", "miss"] else ""
+        return save_to_disk(endpoint, accept_type, f"{qkview_id}-diagnostics{suffix}.pdf")
     result = make_api_request("GET", endpoint, accept_type=accept_type)
     return format_response(result)
 
@@ -560,12 +615,13 @@ def get_qkview_file(qkview_id: str = "", file_hash: str = "", file_path: str = "
 
 @mcp.tool()
 def download_original_qkview(qkview_id: str = "") -> str:
-    """Download the original QKView file that was uploaded."""
+    """Save the original QKView file to ~/Downloads or to F5_IHEALTH_QKVIEW_DIR."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
+    if not qkview_id.isdigit():
+        return "Error: qkview_id must be a number"
     logger.info(f"Downloading original QKView file: {qkview_id}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/files/qkview", accept_type="application/octet-stream")
-    return format_response(result)
+    return save_to_disk(f"/qkviews/{qkview_id}/files/qkview", "application/octet-stream", f"{qkview_id}.qkview")
 
 
 # ============================================================================

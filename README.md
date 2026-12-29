@@ -8,7 +8,7 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 - **list_qkviews** - List all QKView IDs in your account
 - **upload_qkview** - Upload a new QKView file for analysis
 - **delete_qkview** - Delete a specific QKView by ID
-- **delete_all_qkviews** - Delete all QKViews (use with caution!)
+- **delete_all_qkviews** - Delete all QKViews (needs the current number of QKViews as confirmation)
 
 ### QKView Metadata
 - **get_qkview_metadata** - Get metadata including serial number, timestamps, case info
@@ -22,7 +22,7 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 ### QKView Files
 - **list_qkview_files** - List all files in a QKView
 - **get_qkview_file** - Download a specific file by hash
-- **download_original_qkview** - Download the original QKView file
+- **download_original_qkview** - Save the original QKView file to disk
 
 ### QKView Command Output
 - **list_available_commands** - List available tmsh commands
@@ -44,105 +44,57 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 
 1. **F5 iHealth Account** - Create a free account at [account.f5.com](https://account.f5.com/ihealth2)
 2. **API Credentials** - Generate Client ID and Client Secret from [iHealth Settings](https://ihealth2.f5.com/qkview-analyzer/settings)
-3. **Docker** - Installed and running on your system
+3. **Python 3.10 or newer** - On macOS: `brew install python@3.13`. The system Python 3.9 is too old
 
 ## Installation
 
-### Step 1: Clone or Download
+### Step 1: Create the Virtual Environment
 
 ```bash
-# Create the project directory
-mkdir f5-ihealth-mcp
-cd f5-ihealth-mcp
+cd ~/MCPs/mcp-server-ihealth
+/opt/homebrew/bin/python3.13 -m venv .venv
+.venv/bin/pip install -r requirements.lock
 ```
 
-Copy the following files to this directory:
-- `server.py`
-- `requirements.txt`
-- `Dockerfile`
-- `.env.example`
+`requirements.lock` holds the exact tested versions, `requirements.txt` the allowed ranges.
 
 ### Step 2: Configure Credentials
 
 ```bash
-# Copy the example environment file
 cp .env.example .env
-
-# Edit the .env file with your credentials
+chmod 600 .env
 nano .env
 ```
 
-Add your F5 iHealth API credentials:
-```
-F5_IHEALTH_CLIENT_ID=your_actual_client_id
-F5_IHEALTH_CLIENT_SECRET=your_actual_client_secret
-```
+The server reads `.env` from its own folder. Variables that are already set in the environment win.
 
-### Step 3: Build the Docker Image
+### Step 3: Add the Server to Claude Desktop
 
-```bash
-docker build -t f5-ihealth-mcp .
-```
-
-### Step 4: Test the Server
-
-```bash
-# Test that the server starts correctly
-docker run --rm --env-file .env f5-ihealth-mcp
-```
-
-Just see if running the command is successful and no errors. Don't expect the container to run since it is suppose to be run by Claude.
-
-## Claude Desktop Integration
-
-### Step 1: Locate Claude Desktop Config
-
-**macOS:**
-```bash
-nano ~/Library/Application\ Support/Claude/claude_desktop_config.json
-```
-
-**Windows:**
-```bash
-notepad %APPDATA%\Claude\claude_desktop_config.json
-```
-
-**Linux:**
-```bash
-nano ~/.config/Claude/claude_desktop_config.json
-```
-
-### Step 2: Add MCP Server Configuration
-
-Add or merge the following into your `claude_desktop_config.json`:
+Open `~/Library/Application Support/Claude/claude_desktop_config.json` and add the server with absolute paths:
 
 ```json
 {
   "mcpServers": {
     "f5-ihealth": {
-      "command": "docker",
-      "args": [
-        "run",
-        "--rm",
-        "-i",
-        "-e", "F5_IHEALTH_CLIENT_ID",
-        "-e", "F5_IHEALTH_CLIENT_SECRET",
-        "f5-ihealth-mcp"
-      ],
-      "env": {
-        "F5_IHEALTH_CLIENT_ID": "your_client_id_here",
-        "F5_IHEALTH_CLIENT_SECRET": "your_client_secret_here"
-      }
+      "command": "/Users/you/MCPs/mcp-server-ihealth/.venv/bin/python",
+      "args": ["/Users/you/MCPs/mcp-server-ihealth/server.py"]
     }
   }
 }
 ```
 
-Replace the placeholder values with your actual credentials.
+Quit Claude Desktop completely and open it again. Do the same after each change to `server.py`.
 
-### Step 3: Restart Claude Desktop
+### Files on Disk
 
-Completely quit and restart Claude Desktop to load the new MCP server.
+Files are uploaded only from `~/Downloads`, and downloads are saved there. Set `F5_IHEALTH_QKVIEW_DIR` in `.env` to use another folder. Existing files are never overwritten.
+
+### Docker (Optional)
+
+```bash
+docker build -t f5-ihealth-mcp .
+docker run --rm -i --env-file .env -v ~/Downloads:/qkviews f5-ihealth-mcp
+```
 
 ## Usage Examples
 
@@ -199,16 +151,16 @@ https://ihealth2-api.f5.com/qkview-analyzer/api
 - The QKView ID doesn't exist or isn't accessible
 - Verify the QKView ID is correct
 
-**Docker connection issues:**
-- Ensure Docker is running
-- Check Docker has network access
+**The server does not start:**
+- Check that both paths in the Claude Desktop config are absolute and exist
+- If Homebrew removed the Python version that `.venv` was made with, delete `.venv` and create it again
 
 ### Debug Mode
 
-To see detailed logs, run the container interactively:
+To see detailed logs, run the server in a terminal (stop it with Ctrl+C):
 
 ```bash
-docker run --rm -it --env-file .env f5-ihealth-mcp 2>&1 | tee debug.log
+.venv/bin/python server.py 2> debug.log
 ```
 
 ## Security Notes
@@ -216,7 +168,7 @@ docker run --rm -it --env-file .env f5-ihealth-mcp 2>&1 | tee debug.log
 1. **Never commit credentials** - Keep `.env` in `.gitignore`
 2. **Use environment variables** - Don't hardcode credentials
 3. **Rotate credentials** - Periodically regenerate credentials
-4. **Container isolation** - Server runs as non-root user
+4. **File access** - The server runs with your user's rights, but uploads and saves files only in one folder
 
 ## Support
 
