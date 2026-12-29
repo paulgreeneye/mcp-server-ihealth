@@ -11,6 +11,7 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 > - `download_qkview_file` saves single files from a QKView to disk
 > - `delete_all_qkviews` needs a confirmation
 > - `list_qkviews` has filters and paging
+> - `get_qkview_graphs` shows the iHealth graphs and saves them as PNG
 > - `get_qkview_overview` replaces the five `/bigip` tools (`get_bigip_info`, `get_bigip_slot_info`, `get_hardware_info`, `get_software_info`, `get_license_info`), because iHealth answers 404 to all `/bigip` requests
 >
 > The original repository has no license, so this fork does not add one. Rights to the original code remain with its author.
@@ -44,6 +45,9 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 
 ### System Overview
 - **get_qkview_overview** - Get the main facts about the system in one call, like the Status page of the iHealth website: platform, software version and upgrade options, diagnostic counts, HA status, configuration totals, licensed and provisioned modules
+
+### Graphs
+- **get_qkview_graphs** - Show performance graphs (CPU, memory, throughput, connections and others) for 3 hours, 1, 7 or 30 days, and save them as PNG
 
 ### Utilities
 - **get_api_info** - Get API version and parameters
@@ -99,7 +103,7 @@ Quit Claude Desktop completely and open it again. Do the same after each change 
 
 Files are uploaded only from `~/Downloads`, and downloads are saved there. Set `F5_IHEALTH_QKVIEW_DIR` in `.env` to use another folder. Existing files are never overwritten.
 
-`download_qkview_file` keeps the folder structure of the QKView, for example `~/Downloads/12345678/var/log/apm.1`.
+`download_qkview_file` keeps the folder structure of the QKView, for example `~/Downloads/12345678/var/log/apm.1`. Graphs are saved as `~/Downloads/12345678/graphs/CPU_30_days.png`.
 
 ## Usage Examples
 
@@ -121,6 +125,9 @@ Once configured, you can ask Claude to interact with F5 iHealth:
 
 ### Search Logs
 > "Search for 'error' in the logs of QKView 12345678"
+
+### Show Graphs
+> "Show the CPU and throughput graphs of QKView 12345678 for the last 7 days"
 
 ### Save Logs to Disk
 > "Download all var/log/apm* files from QKView 12345678"

@@ -21,7 +21,7 @@ from urllib.parse import urlencode
 from xml.etree import ElementTree
 import httpx
 from dotenv import load_dotenv
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 
 # Read credentials from the .env file next to this script. Variables that are already set win.
@@ -1022,6 +1022,82 @@ def get_qkview_overview(qkview_id: str = "") -> str:
     if problems:
         result["incomplete"] = {f"{name} not available": message for name, message in problems.items()}
     return format_response(result)
+
+
+# ============================================================================
+# QKView Graph Tools
+# ============================================================================
+
+GRAPH_TIMESPANS = ("3_hours", "1_day", "7_days", "30_days")
+MAIN_GRAPHS = "CPU,memorybreakdown,throughput,activecons,newcons,SSLTPSGraph,httprequests"
+MAX_SHOWN_GRAPHS = 12   # graphs over this number are only saved to disk
+
+
+def select_graphs(available: list, wanted: str) -> tuple:
+    """Split 'CPU,GSLB*' into (names of graphs that exist, parts that match none). Case is ignored."""
+    selected, unknown = [], []
+    for part in filter(None, (part.strip() for part in wanted.split(","))):
+        pattern = "*" if part.lower() == "all" else part.lower()
+        matches = [name for name in available if fnmatch.fnmatchcase(name.lower(), pattern)]
+        selected += [name for name in matches if name not in selected]
+        if not matches:
+            unknown.append(part)
+    return selected, unknown
+
+
+def fetch_graph(qkview_id: str, name: str, timespan: str) -> tuple:
+    """Return (path, "") of a graph on disk, saving it first if it is not there, or (None, error)."""
+    file_name = f"{qkview_id}/graphs/{name}_{timespan}.png"
+    path = QKVIEW_DIR / file_name
+    if not path.is_file():
+        result = save_to_disk(f"/qkviews/{qkview_id}/graphs/{name}?timespan={timespan}", "image/png", file_name)
+        if not path.is_file():
+            return None, result
+    with open(path, "rb") as f:
+        if f.read(8) != b"\x89PNG\r\n\x1a\n":
+            return None, f"{path} is not a PNG image"
+    return path, ""
+
+
+@mcp.tool(structured_output=False)
+def get_qkview_graphs(qkview_id: str = "", graphs: str = MAIN_GRAPHS, timespan: str = "30_days"):
+    """Show performance graphs of a QKView as images, and save them as PNG files for the user to open.
+
+    graphs is a comma-separated list of names or globs, such as 'CPU,throughput' or 'GSLB*'; 'all' means every graph.
+    By default the main ones: CPU, memory, throughput, connections, SSL TPS and HTTP requests. An unknown name returns
+    the list of available graphs.
+    timespan is 3_hours, 1_day, 7_days or 30_days. It ends when the QKView was generated. A shorter one shows more detail.
+    Files go to <qkview_id>/graphs in ~/Downloads or in F5_IHEALTH_QKVIEW_DIR, and saved ones are used again. At most 12
+    images are shown in one reply, the others are only saved. Tell the user the folder."""
+    if not qkview_id:
+        return "Error: qkview_id parameter is required"
+    if not qkview_id.isdigit():
+        return "Error: qkview_id must be a number"
+    if timespan not in GRAPH_TIMESPANS:
+        # iHealth answers an unknown timespan with the 30-day graph and no warning
+        return f"Error: timespan must be one of {', '.join(GRAPH_TIMESPANS)}"
+    logger.info(f"Getting graphs {graphs} for {timespan} from QKView: {qkview_id}")
+    try:
+        root = ElementTree.fromstring(read_xml(f"/qkviews/{qkview_id}/graphs"))
+    except ElementTree.ParseError:
+        return "Error: iHealth sent something other than a list of graphs"
+    except (QKViewError, ValueError) as e:
+        return f"Error: {str(e)}"
+    available = sorted({name for element in root.iter() if (name := element.get("category"))}, key=str.lower)
+    selected, unknown = select_graphs(available, graphs)
+    if not selected:
+        return f"Error: No graph matches '{graphs}'. Available graphs: {', '.join(available) or 'none'}"
+    with ThreadPoolExecutor(DOWNLOAD_WORKERS) as pool:
+        results = list(pool.map(lambda name: fetch_graph(qkview_id, name, timespan), selected))
+    ready = [path for path, _ in results if path]
+    lines = [f"{len(ready)} graphs of QKView {qkview_id} for {timespan}, saved in {QKVIEW_DIR / qkview_id / 'graphs'}:"]
+    lines += [path.name for path in ready]
+    lines += [f"{name}: {error}" for name, (path, error) in zip(selected, results) if not path]
+    if len(ready) > MAX_SHOWN_GRAPHS:
+        lines.append(f"Only the first {MAX_SHOWN_GRAPHS} are shown here.")
+    if unknown:
+        lines.append(f"Not found: {', '.join(unknown)}. Available graphs: {', '.join(available)}")
+    return ["\n".join(lines)] + [Image(path=path) for path in ready[:MAX_SHOWN_GRAPHS]]
 
 
 # ============================================================================
