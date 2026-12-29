@@ -2,6 +2,16 @@
 
 A production-ready Model Context Protocol (MCP) server that provides tools for interacting with the F5 iHealth qkview-analyzer REST API. This server enables AI assistants like Claude to manage and analyze QKView diagnostic files from F5 BIG-IP systems.
 
+> This is a fork of [michelangelodorado/mcp-server-ihealth](https://github.com/michelangelodorado/mcp-server-ihealth) by Michelangelo Dorado, who wrote the original server.
+>
+> Changes in this fork:
+> - Runs natively on macOS from a virtual environment; Docker is optional
+> - `get_qkview_file`, `search_qkview_logs`, `list_qkview_files`, `get_command_output` and `get_api_info` are fixed and extended with filters and paging
+> - Original QKViews and PDF diagnostics are saved to disk, and uploads are limited to one folder
+> - `delete_all_qkviews` needs a confirmation
+>
+> The original repository has no license, so this fork does not add one. Rights to the original code remain with its author.
+
 ## Features
 
 ### QKView Collection Management
