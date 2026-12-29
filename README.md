@@ -5,7 +5,7 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 > This is a fork of [michelangelodorado/mcp-server-ihealth](https://github.com/michelangelodorado/mcp-server-ihealth) by Michelangelo Dorado, who wrote the original server.
 >
 > Changes in this fork:
-> - Runs natively on macOS from a virtual environment; Docker is optional
+> - Runs natively on macOS from a virtual environment instead of Docker
 > - `get_qkview_file`, `search_qkview_logs`, `list_qkview_files`, `get_command_output` and `get_api_info` are fixed and extended with filters and paging
 > - Original QKViews and PDF diagnostics are saved to disk, and uploads are limited to one folder
 > - `delete_all_qkviews` needs a confirmation
@@ -98,13 +98,6 @@ Quit Claude Desktop completely and open it again. Do the same after each change 
 ### Files on Disk
 
 Files are uploaded only from `~/Downloads`, and downloads are saved there. Set `F5_IHEALTH_QKVIEW_DIR` in `.env` to use another folder. Existing files are never overwritten.
-
-### Docker (Optional)
-
-```bash
-docker build -t f5-ihealth-mcp .
-docker run --rm -i --env-file .env -v ~/Downloads:/qkviews f5-ihealth-mcp
-```
 
 ## Usage Examples
 
