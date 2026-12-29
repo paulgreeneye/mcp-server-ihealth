@@ -10,6 +10,7 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 > - Original QKViews and PDF diagnostics are saved to disk, and uploads are limited to one folder
 > - `download_qkview_file` saves single files from a QKView to disk
 > - `delete_all_qkviews` needs a confirmation
+> - `get_qkview_overview` replaces the five `/bigip` tools (`get_bigip_info`, `get_bigip_slot_info`, `get_hardware_info`, `get_software_info`, `get_license_info`), because iHealth answers 404 to all `/bigip` requests
 >
 > The original repository has no license, so this fork does not add one. Rights to the original code remain with its author.
 
@@ -40,12 +41,8 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 - **list_available_commands** - List available tmsh commands
 - **get_command_output** - Get output of a specific command
 
-### BIG-IP System Data
-- **get_bigip_info** - Get complete BIG-IP system information
-- **get_bigip_slot_info** - Get info for a specific slot
-- **get_hardware_info** - Get hardware details
-- **get_software_info** - Get software version details
-- **get_license_info** - Get licensing information
+### System Overview
+- **get_qkview_overview** - Get the main facts about the system in one call, like the Status page of the iHealth website: platform, software version and upgrade options, diagnostic counts, HA status, configuration totals, licensed and provisioned modules
 
 ### Utilities
 - **get_api_info** - Get API version and parameters

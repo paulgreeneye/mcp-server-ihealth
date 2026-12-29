@@ -741,56 +741,254 @@ def get_command_output(qkview_id: str = "", command_name: str = "", search: str 
 
 
 # ============================================================================
-# QKView BIG-IP Data Tools
+# QKView Overview Tool
 # ============================================================================
 
-@mcp.tool()
-def get_bigip_info(qkview_id: str = "") -> str:
-    """Get BIG-IP system information from a QKView including hardware, software, and licensing details."""
-    if not qkview_id:
-        return "Error: qkview_id parameter is required"
-    logger.info(f"Getting BIG-IP info for QKView: {qkview_id}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/bigip")
-    return format_response(result)
+# Commands that hold what the overview endpoint leaves out
+OVERVIEW_COMMANDS = {
+    "hardware": "show /sys hardware",
+    "version": "show /sys version detail",
+    "license": "show /sys license detail",
+    "sync": "show /cm sync-status",
+    "failover": "show /cm failover-status",
+}
+
+
+def without_empty(value):
+    """Drop nulls, empty values and iHealth's "[No data available]" from nested data. Zero and False stay."""
+    if isinstance(value, dict):
+        cleaned = {key: without_empty(item) for key, item in value.items()}
+        return {key: item for key, item in cleaned.items() if item not in (None, "", [], {})}
+    if isinstance(value, list):
+        return [item for item in map(without_empty, value) if item not in (None, "", [], {})]
+    if isinstance(value, str):
+        value = value.strip()
+        return None if value == "[No data available]" else value
+    return value
+
+
+def read_json(endpoint: str) -> dict:
+    """Request an endpoint and return its JSON object."""
+    result = make_api_request("GET", endpoint, accept_type=f"{ACCEPT_HEADER}+json")
+    if "error" in result:
+        raise QKViewError(f"{result['error']} {result.get('details', '')}".strip())
+    if result.get("status") == "processing":
+        raise QKViewError(result["message"])
+    return result
+
+
+def read_commands(qkview_id: str, commands: dict) -> dict:
+    """Read several commands in one request. commands is {key: name}, the reply {key: output}."""
+    ids = dict(get_id_list(qkview_id, "commands"))
+    wanted = {ids[name]: key for key, name in commands.items() if name in ids}
+    if not wanted:
+        return {}
+    text = read_xml(f"/qkviews/{qkview_id}/commands?resources={','.join(wanted)}")
+    try:
+        root = ElementTree.fromstring(text)
+    except ElementTree.ParseError:
+        raise QKViewError("iHealth sent something other than command outputs")
+    return {
+        wanted[element.get("id")]: "\n".join(decode_command_output(output.text or "") for output in element.iter("output"))
+        for element in root.iter("command") if element.get("id") in wanted
+    }
+
+
+def find_field(text: str, label: str) -> str:
+    """Return the value of the first 'label   value' line of a tmsh output."""
+    match = re.search(rf"^[ \t]*{re.escape(label)}[ \t]{{2,}}(\S.*?)[ \t]*$", text, re.MULTILINE)
+    return match.group(1) if match else ""
+
+
+def parse_cm_status(text: str) -> dict:
+    """Read the status, summary and details of 'show /cm sync-status' or 'show /cm failover-status'."""
+    details = re.search(r"^Details[ \t]*\n((?:[ \t]+\S.*\n?)+)", text, re.MULTILINE)
+    return {
+        "status": find_field(text, "Status"),
+        "mode": find_field(text, "Mode"),
+        "summary": find_field(text, "Summary"),
+        "details": [line.strip() for line in details.group(1).splitlines()] if details else [],
+    }
+
+
+def timestamp_to_utc(milliseconds) -> str:
+    """Turn an iHealth timestamp into text such as '2026-12-20 21:32:43 UTC'."""
+    if not isinstance(milliseconds, (int, float)):
+        return ""
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(milliseconds / 1000))
+
+
+def summarize_diagnostics(data: dict) -> dict:
+    """Turn '8 Critical' into 8 and keep the rest of a diagnostic overview."""
+    counts = {level: data.get(level) for level in ("critical", "high", "medium", "low", "info")}
+    return {
+        **{level: int(text.split()[0]) if text and text.split()[0].isdigit() else text for level, text in counts.items()},
+        "status": data.get("status"),
+        "recommendation": data.get("recommendation"),
+        "running": data.get("running"),
+        "all_passed": data.get("allPassed"),
+    }
+
+
+def summarize_release(software: dict, prefix: str, version_key: str = "") -> dict:
+    """Collect the fields of one release, such as installedHf*, from the software part of the overview."""
+    version = software.get(version_key or f"{prefix}Version")
+    return {
+        "version": version,
+        "build": software.get(f"{prefix}Build"),
+        "release_date": software.get(f"{prefix}ReleaseDate"),
+        "end_of_software_development": software.get(f"{prefix}Eosd"),
+        "release_notes": software.get(f"{prefix}ReleaseNotesUrl"),
+    } if version else {}
+
+
+def build_overview(qkview_id: str, overview: dict, metadata: dict, commands: dict) -> dict:
+    """Combine the iHealth replies into the content of the Status page of the iHealth website."""
+    system = overview.get("systemInfo") or {}
+    software = overview.get("softwareInfo") or {}
+    totals = overview.get("configTotals") or {}
+    diagnostics = overview.get("diagnosticOverview") or {}
+    upload = metadata.get("upload") or {}
+    hardware, version, license_text = (commands.get(key, "") for key in ("hardware", "version", "license"))
+    system_section = hardware.partition("System Information")[2]
+    return without_empty({
+        "qkview": {
+            "id": qkview_id,
+            "file_name": metadata.get("file_name"),
+            "file_size_mb": round((metadata.get("file_size") or 0) / 1024 ** 2) or None,
+            "description": metadata.get("description"),
+            "f5_support_case": metadata.get("f5_support_case"),
+            "generated": timestamp_to_utc(metadata.get("generation_date")),
+            "uploaded": timestamp_to_utc(upload.get("date")),
+            "uploaded_by": (upload.get("performed_by") or {}).get("email"),
+            "expires": timestamp_to_utc(metadata.get("expiration_date")),
+            "processing_status": metadata.get("processing_status"),
+            "processing_messages": metadata.get("processing_messages"),
+            "url": metadata.get("gui_uri"),
+        },
+        "system": {
+            "hostname": system.get("hostname") or metadata.get("hostname"),
+            "platform": system.get("marketingName"),
+            "platform_id": find_field(system_section, "Type"),
+            "host_platform_id": find_field(hardware, "Host platform name"),
+            "chassis_serial": system.get("chassisSn") or metadata.get("chassis_serial"),
+            "blade_serial": system.get("bladeSn"),
+            "status": system.get("status"),
+            "uptime": system.get("uptime"),
+            "load_average": system.get("loadAverage"),
+            "physical_memory": system.get("physicalMemory"),
+            "cpu": system.get("bladesCpusCores") or system.get("cpusCores"),
+            "cpu_model": find_field(hardware.partition("cpus")[2], "Model"),
+            "time_zone": system.get("timeZone"),
+            "time_offset": system.get("offsetFromPreferred"),
+            "maintenance_mode": overview.get("maintenanceMode"),
+        },
+        "software": {
+            "product": software.get("product"),
+            "version": software.get("version"),
+            "build": software.get("build"),
+            "edition": software.get("edition"),
+            "build_date": software.get("date"),
+            "hotfixes": re.findall(r"^Hotfix[ \t]+(\S+)", version, re.MULTILINE),
+            "hotfix_changes": software.get("hotfixCRs"),
+            "engineering_hotfix_changes": software.get("engHotfixCRs"),
+            "host_software_version": software.get("hostVersion"),
+            "sslo_version": software.get("ssloVersion"),
+            "sslo_release": software.get("ssloRelease"),
+            "installed_base": summarize_release(software, "installed"),
+            "installed_hotfix": summarize_release(software, "installedHf"),
+            "latest_hotfix_for_installed": summarize_release(software, "installedLatestHf"),
+            "latest_base": summarize_release(software, "latest"),
+            "latest_hotfix": summarize_release(software, "latestHf"),
+            "upgrade_options": {
+                "hotfix": diagnostics.get("upgOptHotfix"),
+                "same_line": diagnostics.get("upgOptLine"),
+                "latest_release": diagnostics.get("upgOptLatest"),
+            },
+        },
+        "end_of_life": {
+            group: [f"{item.get('msg')}: {item.get('date')}" if isinstance(item, dict) else item for item in items]
+            if isinstance(items, list) else items
+            for group, items in (overview.get("eolInfo") or {}).items()
+        },
+        "diagnostics": summarize_diagnostics(diagnostics),
+        "security_diagnostics": summarize_diagnostics(overview.get("securityDiagnosticOverview") or {}),
+        "high_availability": {
+            "autosync_device_groups": overview.get("deviceGroups"),
+            "sync": parse_cm_status(commands.get("sync", "")),
+            "failover": parse_cm_status(commands.get("failover", "")),
+        },
+        "config_totals": {
+            "virtuals": totals.get("virtuals"),
+            "nodes": totals.get("nodes"),
+            "pools": totals.get("pools"),
+            "irules": totals.get("irules"),
+            "snats": totals.get("snats"),
+            "nats": totals.get("nats"),
+            "access_profiles": totals.get("accessProfiles"),
+            "monitor_instances": totals.get("monitors"),
+            "monitor_instances_by_type": {
+                name: count for item in totals.get("monitorCounts") or [] for name, count in item.items()
+            },
+        },
+        "license": {
+            "licensed_on": find_field(license_text, "Licensed on"),
+            "service_check_date": find_field(license_text, "Service Check Date"),
+            "license_end_date": find_field(license_text, "License End Date"),
+            "modules": [
+                {
+                    "name": module.get("fullName") or module.get("name"),
+                    "licensed": module.get("licensed"),
+                    "provisioned": module.get("provisionLevel"),
+                }
+                for module in overview.get("productInfo") or [] if module.get("licensed") or module.get("provisioned")
+            ],
+        },
+        # Filled only for chassis, F5OS and NGINX packages
+        "viprion_cluster": overview.get("viprionCluster"),
+        "f5os_config_totals": overview.get("f5OSConfigTotals"),
+        "f5os_system_status": overview.get("f5OSSystemStatus"),
+        "nginx_entitlement": overview.get("nginxEntitlement"),
+        "integrity_check": overview.get("integrityCheck"),
+    })
 
 
 @mcp.tool()
-def get_bigip_slot_info(qkview_id: str = "", slot_number: str = "0") -> str:
-    """Get BIG-IP information for a specific slot. Use slot 0 for appliances or specify blade slot for chassis."""
+def get_qkview_overview(qkview_id: str = "") -> str:
+    """Get the main facts about the system in a QKView, like the Status page of the iHealth website. Start here.
+
+    Covers hostname, platform, serial numbers, uptime, software version, hotfixes and upgrade options, end of life dates,
+    number of diagnostic hits by severity, HA sync and failover status, configuration totals, licensed and provisioned
+    modules, and the QKView file itself. Fields without data are left out, and so are modules that are neither licensed
+    nor provisioned. For full hardware or license details use get_command_output with 'show /sys hardware' or
+    'show /sys license detail'."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
-    logger.info(f"Getting BIG-IP slot {slot_number} info for QKView: {qkview_id}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/bigip/{slot_number}")
-    return format_response(result)
-
-
-@mcp.tool()
-def get_hardware_info(qkview_id: str = "", slot_number: str = "0") -> str:
-    """Get hardware information from a QKView for a specific slot."""
-    if not qkview_id:
-        return "Error: qkview_id parameter is required"
-    logger.info(f"Getting hardware info for QKView: {qkview_id}, slot: {slot_number}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/bigip/{slot_number}/hardware")
-    return format_response(result)
-
-
-@mcp.tool()
-def get_software_info(qkview_id: str = "", slot_number: str = "0") -> str:
-    """Get software version information from a QKView for a specific slot."""
-    if not qkview_id:
-        return "Error: qkview_id parameter is required"
-    logger.info(f"Getting software info for QKView: {qkview_id}, slot: {slot_number}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/bigip/{slot_number}/software")
-    return format_response(result)
-
-
-@mcp.tool()
-def get_license_info(qkview_id: str = "", slot_number: str = "0") -> str:
-    """Get licensing information from a QKView for a specific slot."""
-    if not qkview_id:
-        return "Error: qkview_id parameter is required"
-    logger.info(f"Getting license info for QKView: {qkview_id}, slot: {slot_number}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/bigip/{slot_number}/license")
+    if not qkview_id.isdigit():
+        return "Error: qkview_id must be a number"
+    logger.info(f"Getting overview for QKView: {qkview_id}")
+    replies, problems = {}, {}
+    try:
+        get_auth_token()  # once, so that the parallel requests share it
+    except ValueError as e:
+        return f"Error: {str(e)}"
+    with ThreadPoolExecutor(3) as pool:
+        jobs = {
+            "overview": pool.submit(read_json, f"/qkviews/{qkview_id}/overview"),
+            "metadata": pool.submit(read_json, f"/qkviews/{qkview_id}"),
+            "commands": pool.submit(read_commands, qkview_id, OVERVIEW_COMMANDS),
+        }
+        for name, job in jobs.items():
+            try:
+                replies[name] = job.result()
+            except (QKViewError, ValueError) as e:
+                replies[name] = {}
+                problems[name] = str(e)
+    if len(problems) == len(jobs):
+        return f"Error: {problems['overview']}"
+    result = build_overview(qkview_id, replies["overview"], replies["metadata"], replies["commands"])
+    if problems:
+        result["incomplete"] = {f"{name} not available": message for name, message in problems.items()}
     return format_response(result)
 
 
