@@ -4,6 +4,9 @@
 import os
 import re
 import sys
+import gzip
+import zlib
+import shutil
 import json
 import html
 import base64
@@ -51,6 +54,7 @@ MAX_REPLY_BYTES = 1_500_000   # some MCP clients refuse replies over 4 MiB, and 
 MAX_LINE_CHARS = 2000         # longer lines are shortened in search results
 SEARCH_SECONDS = 40           # a log search returns what it has after this long
 SEARCH_WORKERS = 8
+DOWNLOAD_WORKERS = 4
 
 # File and command lists: (qkview_id, "files" or "commands") -> (fetched_at, [(name, id), ...])
 _list_cache = {}
@@ -328,13 +332,19 @@ def iter_file_lines(client: httpx.Client, token: str, qkview_id: str, file_id: s
             return
 
 
-def save_to_disk(endpoint: str, accept_type: str, file_name: str) -> str:
-    """Stream an API reply into a new file in QKVIEW_DIR. An existing file is never overwritten."""
+def save_to_disk(endpoint: str, accept_type: str, file_name: str, unpack: bool = False) -> str:
+    """Stream an API reply into a new file in QKVIEW_DIR. An existing file is never overwritten.
+
+    file_name may hold subfolders, which are created. unpack=True decompresses the reply if it is gzip."""
     target = QKVIEW_DIR / file_name
+    if not target.resolve().is_relative_to(QKVIEW_DIR):
+        return f"Error: {file_name} is outside {QKVIEW_DIR}"
     if target.exists():
         return f"Error: File already exists: {target}"
-    partial = target.with_name(f".{file_name}.{os.getpid()}.part")
+    partial = target.with_name(f".{target.name}.{os.getpid()}.part")
+    unpacked = partial.with_suffix(".unpacked")
     try:
+        target.parent.mkdir(parents=True, exist_ok=True)
         headers = {"Authorization": f"Bearer {get_auth_token()}", "Accept": accept_type, "User-Agent": USER_AGENT}
         with httpx.Client(timeout=120.0, follow_redirects=True) as client:
             with client.stream("GET", f"{API_BASE_URL}{endpoint}", headers=headers) as response:
@@ -347,13 +357,32 @@ def save_to_disk(endpoint: str, accept_type: str, file_name: str) -> str:
                 with open(partial, "xb") as f:
                     for chunk in response.iter_bytes():
                         f.write(chunk)
-        size = partial.stat().st_size
-        partial.rename(target)
+        ready = partial
+        if unpack and is_gzip(partial):
+            with gzip.open(partial, "rb") as source, open(unpacked, "xb") as f:
+                shutil.copyfileobj(source, f, 1_048_576)
+            ready = unpacked
+        size = ready.stat().st_size
+        ready.rename(target)
         return f"Saved {size} bytes to {target}"
-    except (ValueError, OSError, httpx.HTTPError) as e:
-        return f"Error saving {file_name}: {str(e)}"
+    except (ValueError, OSError, EOFError, zlib.error, httpx.HTTPError) as e:
+        return f"Error saving {file_name}: {str(e) or type(e).__name__}"
     finally:
         partial.unlink(missing_ok=True)
+        unpacked.unlink(missing_ok=True)
+
+
+def is_gzip(path: Path) -> bool:
+    """Tell whether a file starts with the gzip signature."""
+    with open(path, "rb") as f:
+        return f.read(2) == b"\x1f\x8b"
+
+
+def missing_file_message(entries: list, name: str, qkview_id: str) -> str:
+    """Say that a path is not in a QKView and suggest similar ones."""
+    similar = [path for path, _ in select_files(entries, name)][:10]
+    hint = "Similar paths:\n" + "\n".join(similar) if similar else "Use list_qkview_files to find the path."
+    return f"Error: {name} is not in QKView {qkview_id}. {hint}"
 
 
 def collect_page(lines, matcher, start_line: int, max_lines: int) -> dict:
@@ -600,9 +629,7 @@ def get_qkview_file(qkview_id: str = "", file_hash: str = "", file_path: str = "
             entries = get_file_list(qkview_id)
             file_id = dict(entries).get(name)
             if not file_id:
-                similar = [path for path, _ in select_files(entries, name)][:10]
-                hint = "Similar paths:\n" + "\n".join(similar) if similar else "Use list_qkview_files to find the path."
-                return f"Error: {name} is not in QKView {qkview_id}. {hint}"
+                return missing_file_message(entries, name, qkview_id)
             return read_file_page(name, qkview_id, file_id, search, regex, start_line, max_lines)
     except BinaryFileError as e:
         return f"{name}: binary file, {str(e)}. The content is not shown."
@@ -611,6 +638,53 @@ def get_qkview_file(qkview_id: str = "", file_hash: str = "", file_path: str = "
     except (QKViewError, ValueError, httpx.HTTPError) as e:
         logger.error(f"Failed to read {name}: {str(e)}")
         return f"Error: {name}: {str(e)}"
+
+
+@mcp.tool()
+def download_qkview_file(qkview_id: str = "", file_path: str = "", max_files: int = 50) -> str:
+    """Save files from a QKView to disk, uncompressed, for analysis with local tools such as grep.
+
+    file_path is one path, such as 'var/log/apm.1', or a glob, such as 'var/log/apm*'. Nothing is saved if a glob
+    matches more than max_files files. Files go to <qkview_id>/<file_path> in ~/Downloads or in
+    F5_IHEALTH_QKVIEW_DIR; a .gz file is unpacked and loses that suffix. Existing files are not overwritten.
+    Returns the full path and size of each file."""
+    if not qkview_id:
+        return "Error: qkview_id parameter is required"
+    if not qkview_id.isdigit():
+        return "Error: qkview_id must be a number"
+    name = normalize_path(file_path)
+    if not name:
+        return "Error: file_path parameter is required"
+    logger.info(f"Downloading {name} from QKView: {qkview_id}")
+    try:
+        entries = get_file_list(qkview_id)
+        selected = [entry for entry in entries if entry[0] == name]
+        if not selected and any(char in name for char in "*?["):
+            selected = select_files(entries, name)
+        if not selected:
+            return missing_file_message(entries, name, qkview_id)
+        if len(selected) > max_files:
+            return f"Error: {len(selected)} files match '{name}', limit is max_files={max_files}. Nothing was saved."
+        get_auth_token()  # fill the token cache once, before the threads need it
+    except (QKViewError, ValueError) as e:
+        return f"Error: {str(e)}"
+
+    known = {path for path, _ in entries}
+
+    def save(entry):
+        path, file_id = entry
+        plain = path.removesuffix(".gz")
+        # Keep x.gz packed when the QKView also has x, or both would be saved under one name
+        unpack = plain != path and plain not in known
+        return save_to_disk(f"/qkviews/{qkview_id}/files/{file_id}", "application/octet-stream",
+                            f"{qkview_id}/{plain if unpack else path}", unpack)
+
+    with ThreadPoolExecutor(DOWNLOAD_WORKERS) as pool:
+        results = list(pool.map(save, selected))
+    if len(results) == 1:
+        return results[0]
+    saved = sum(result.startswith("Saved") for result in results)
+    return "\n".join([f"Saved {saved} of {len(results)} files."] + results)
 
 
 @mcp.tool()

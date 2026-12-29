@@ -8,6 +8,7 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 > - Runs natively on macOS from a virtual environment instead of Docker
 > - `get_qkview_file`, `search_qkview_logs`, `list_qkview_files`, `get_command_output` and `get_api_info` are fixed and extended with filters and paging
 > - Original QKViews and PDF diagnostics are saved to disk, and uploads are limited to one folder
+> - `download_qkview_file` saves single files from a QKView to disk
 > - `delete_all_qkviews` needs a confirmation
 >
 > The original repository has no license, so this fork does not add one. Rights to the original code remain with its author.
@@ -31,7 +32,8 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 
 ### QKView Files
 - **list_qkview_files** - List all files in a QKView
-- **get_qkview_file** - Download a specific file by hash
+- **get_qkview_file** - Read a text file by path or hash, with search and paging
+- **download_qkview_file** - Save one file, or all files that match a glob, to disk uncompressed
 - **download_original_qkview** - Save the original QKView file to disk
 
 ### QKView Command Output
@@ -99,6 +101,8 @@ Quit Claude Desktop completely and open it again. Do the same after each change 
 
 Files are uploaded only from `~/Downloads`, and downloads are saved there. Set `F5_IHEALTH_QKVIEW_DIR` in `.env` to use another folder. Existing files are never overwritten.
 
+`download_qkview_file` keeps the folder structure of the QKView, for example `~/Downloads/12345678/var/log/apm.1`.
+
 ## Usage Examples
 
 Once configured, you can ask Claude to interact with F5 iHealth:
@@ -117,6 +121,9 @@ Once configured, you can ask Claude to interact with F5 iHealth:
 
 ### Search Logs
 > "Search for 'error' in the logs of QKView 12345678"
+
+### Save Logs to Disk
+> "Download all var/log/apm* files from QKView 12345678"
 
 ## API Reference
 
