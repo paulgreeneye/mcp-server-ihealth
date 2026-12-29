@@ -1,5 +1,6 @@
 """Offline tests: every reply of iHealth is replaced with sample data."""
 
+import asyncio
 import json
 import logging
 import sys
@@ -60,6 +61,27 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(reply["total"], 2)
         self.assertEqual(reply["next_offset"], 1)
         self.assertEqual(reply["diagnostics"][0]["summary"], "Summary of D1")
+
+
+class FindFileTest(unittest.TestCase):
+    def test_exact_path_wins(self):
+        self.assertEqual(server.find_file([("a.1", "x"), ("a.1_transformed", "y")], "a.1"), ("a.1", "x"))
+
+    def test_single_variant_is_found(self):
+        self.assertEqual(server.find_file([("a.1_transformed", "y")], "a.1"), ("a.1_transformed", "y"))
+        self.assertEqual(server.find_file([("a.1_truncated", "z")], "a.1"), ("a.1_truncated", "z"))
+
+    def test_nothing_is_guessed(self):
+        self.assertIsNone(server.find_file([("a.1_transformed", "y"), ("a.1_truncated", "z")], "a.1"))
+        self.assertIsNone(server.find_file([("a.10_transformed", "y")], "a.1"))
+
+
+class SchemaTest(unittest.TestCase):
+    def test_qkview_id_is_required(self):
+        tools = [tool for tool in asyncio.run(server.mcp.list_tools()) if "qkview_id" in tool.inputSchema["properties"]]
+        self.assertEqual(len(tools), 14)
+        for tool in tools:
+            self.assertIn("qkview_id", tool.inputSchema.get("required", []), tool.name)
 
 
 if __name__ == "__main__":

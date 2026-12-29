@@ -387,6 +387,17 @@ def is_gzip(path: Path) -> bool:
         return f.read(2) == b"\x1f\x8b"
 
 
+def find_file(entries: list, name: str) -> tuple:
+    """Return (path, file_id) of a file, or None. 'audit.4' also finds 'audit.4_transformed' if only one file fits.
+
+    iHealth adds such a suffix to logs that it unpacked or cut."""
+    known = dict(entries)
+    if name in known:
+        return name, known[name]
+    variants = [name + suffix for suffix in ("_transformed", "_truncated") if name + suffix in known]
+    return (variants[0], known[variants[0]]) if len(variants) == 1 else None
+
+
 def missing_file_message(entries: list, name: str, qkview_id: str) -> str:
     """Say that a path is not in a QKView and suggest similar ones."""
     similar = [path for path, _ in select_files(entries, name)][:10]
@@ -509,7 +520,7 @@ def upload_qkview(file_path: str = "", description: str = "", visible_in_gui: st
 
 
 @mcp.tool(annotations=DELETES)
-def delete_qkview(qkview_id: str = "") -> str:
+def delete_qkview(qkview_id: str) -> str:
     """Delete a specific QKView from your iHealth account by its ID."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
@@ -540,7 +551,7 @@ def delete_all_qkviews(confirm_count: int = -1) -> str:
 # ============================================================================
 
 @mcp.tool(annotations=READS)
-def get_qkview_metadata(qkview_id: str = "") -> str:
+def get_qkview_metadata(qkview_id: str) -> str:
     """Get metadata for a specific QKView including serial number, timestamps, and case info."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
@@ -550,7 +561,7 @@ def get_qkview_metadata(qkview_id: str = "") -> str:
 
 
 @mcp.tool(annotations=OVERWRITES)
-def update_qkview_metadata(qkview_id: str = "", description: str = "", visible_in_gui: str = "", f5_support_case: str = "", non_f5_case: str = "") -> str:
+def update_qkview_metadata(qkview_id: str, description: str = "", visible_in_gui: str = "", f5_support_case: str = "", non_f5_case: str = "") -> str:
     """Update metadata for a specific QKView such as description, visibility, and case numbers."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
@@ -633,7 +644,7 @@ def read_diagnostics(qkview_id: str, diagnostic_set: str) -> list:
 
 
 @mcp.tool(annotations=READS)
-def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "hit", importance: str = "", search: str = "", name: str = "", details: bool = False, limit: int = 50, offset: int = 0) -> str:
+def get_qkview_diagnostics(qkview_id: str, diagnostic_set: str = "hit", importance: str = "", search: str = "", name: str = "", details: bool = False, limit: int = 50, offset: int = 0) -> str:
     """List the diagnostics of a QKView, the most important first, or show some of them in full.
 
     diagnostic_set is 'hit' for issues that were found or 'miss' for checks that passed.
@@ -712,7 +723,7 @@ def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "hit", imp
 
 
 @mcp.tool(annotations=SAVES_FILES)
-def download_diagnostics_report(qkview_id: str = "", report_format: str = "pdf", diagnostic_set: str = "hit") -> str:
+def download_diagnostics_report(qkview_id: str, report_format: str = "pdf", diagnostic_set: str = "hit") -> str:
     """Save the full diagnostics report of a QKView as a PDF or CSV file for the user.
 
     report_format is 'pdf' or 'csv'. diagnostic_set is 'hit' for issues that were found or 'miss' for passed checks.
@@ -737,7 +748,7 @@ def download_diagnostics_report(qkview_id: str = "", report_format: str = "pdf",
 # ============================================================================
 
 @mcp.tool(annotations=READS)
-def list_qkview_files(qkview_id: str = "", path_filter: str = "", limit: int = 500, include_hashes: bool = False) -> str:
+def list_qkview_files(qkview_id: str, path_filter: str = "", limit: int = 500, include_hashes: bool = False) -> str:
     """List the files in a QKView, one path per line. Pass a path to get_qkview_file as file_path.
 
     path_filter keeps paths that contain it, such as 'var/log/audit', or match it as a glob, such as '*.conf'.
@@ -759,12 +770,13 @@ def list_qkview_files(qkview_id: str = "", path_filter: str = "", limit: int = 5
 
 
 @mcp.tool(annotations=READS)
-def get_qkview_file(qkview_id: str = "", file_hash: str = "", file_path: str = "", search: str = "", regex: bool = False, start_line: int = 1, max_lines: int = 500) -> str:
+def get_qkview_file(qkview_id: str, file_hash: str = "", file_path: str = "", search: str = "", regex: bool = False, start_line: int = 1, max_lines: int = 500) -> str:
     """Read a text file from a QKView by file_path, such as 'var/log/audit.1', or by file_hash.
 
     Returns a summary line, then up to max_lines lines starting at start_line. With search, returns only the lines
     that contain it, each with its line number; regex=true treats search as a regular expression. Case is ignored.
-    For a binary file only the size is returned."""
+    For a binary file only the size is returned. iHealth stores most rotated logs as 'audit.4_transformed'; 'audit.4'
+    opens that file too, and the reply has the real name. To search several files use search_qkview_logs."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
     if not file_hash and not file_path:
@@ -779,9 +791,10 @@ def get_qkview_file(qkview_id: str = "", file_hash: str = "", file_path: str = "
                 raise
             # The id built from the path is unknown: look the path up in the file list
             entries = get_file_list(qkview_id)
-            file_id = dict(entries).get(name)
-            if not file_id:
+            found = find_file(entries, name)
+            if not found:
                 return missing_file_message(entries, name, qkview_id)
+            name, file_id = found
             return read_file_page(name, qkview_id, file_id, search, regex, start_line, max_lines)
     except BinaryFileError as e:
         return f"{name}: binary file, {str(e)}. The content is not shown."
@@ -793,11 +806,11 @@ def get_qkview_file(qkview_id: str = "", file_hash: str = "", file_path: str = "
 
 
 @mcp.tool(annotations=SAVES_FILES)
-def download_qkview_file(qkview_id: str = "", file_path: str = "", max_files: int = 50) -> str:
+def download_qkview_file(qkview_id: str, file_path: str = "", max_files: int = 50) -> str:
     """Save files from a QKView to disk, uncompressed, for analysis with local tools such as grep.
 
     file_path is one path, such as 'var/log/apm.1', or a glob, such as 'var/log/apm*'. Nothing is saved if a glob
-    matches more than max_files files. Files go to <qkview_id>/<file_path> in ~/Downloads or in
+    matches more than max_files files. 'var/log/audit.4' also finds 'var/log/audit.4_transformed'. Files go to <qkview_id>/<file_path> in ~/Downloads or in
     F5_IHEALTH_QKVIEW_DIR; a .gz file is unpacked and loses that suffix. Existing files are not overwritten.
     Returns the full path and size of each file."""
     if not qkview_id:
@@ -810,7 +823,8 @@ def download_qkview_file(qkview_id: str = "", file_path: str = "", max_files: in
     logger.info(f"Downloading {name} from QKView: {qkview_id}")
     try:
         entries = get_file_list(qkview_id)
-        selected = [entry for entry in entries if entry[0] == name]
+        found = find_file(entries, name)
+        selected = [found] if found else []
         if not selected and any(char in name for char in "*?["):
             selected = select_files(entries, name)
         if not selected:
@@ -840,7 +854,7 @@ def download_qkview_file(qkview_id: str = "", file_path: str = "", max_files: in
 
 
 @mcp.tool(annotations=SAVES_FILES)
-def download_original_qkview(qkview_id: str = "") -> str:
+def download_original_qkview(qkview_id: str) -> str:
     """Save the original QKView file to ~/Downloads or to F5_IHEALTH_QKVIEW_DIR."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
@@ -855,7 +869,7 @@ def download_original_qkview(qkview_id: str = "") -> str:
 # ============================================================================
 
 @mcp.tool(annotations=READS)
-def list_available_commands(qkview_id: str = "") -> str:
+def list_available_commands(qkview_id: str) -> str:
     """List available tmsh commands that can be retrieved from a QKView."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
@@ -865,7 +879,7 @@ def list_available_commands(qkview_id: str = "") -> str:
 
 
 @mcp.tool(annotations=READS)
-def get_command_output(qkview_id: str = "", command_name: str = "", search: str = "", regex: bool = False, start_line: int = 1, max_lines: int = 500) -> str:
+def get_command_output(qkview_id: str, command_name: str = "", search: str = "", regex: bool = False, start_line: int = 1, max_lines: int = 500) -> str:
     """Read the output of a command captured in a QKView, such as 'ps aux' or 'list ltm rule', as text.
 
     command_name is a name from list_available_commands, a part of it that fits one command only, or a command hash.
@@ -1106,7 +1120,7 @@ def build_overview(qkview_id: str, overview: dict, metadata: dict, commands: dic
 
 
 @mcp.tool(annotations=READS)
-def get_qkview_overview(qkview_id: str = "") -> str:
+def get_qkview_overview(qkview_id: str) -> str:
     """Get the main facts about the system in a QKView, like the Status page of the iHealth website. Start here.
 
     Covers hostname, platform, serial numbers, uptime, software version, hotfixes and upgrade options, end of life dates,
@@ -1180,7 +1194,7 @@ def fetch_graph(qkview_id: str, name: str, timespan: str) -> tuple:
 
 
 @mcp.tool(annotations=SAVES_FILES, structured_output=False)
-def get_qkview_graphs(qkview_id: str = "", graphs: str = MAIN_GRAPHS, timespan: str = "30_days"):
+def get_qkview_graphs(qkview_id: str, graphs: str = MAIN_GRAPHS, timespan: str = "30_days"):
     """Show performance graphs of a QKView as images, and save them as PNG files for the user to open.
 
     graphs is a comma-separated list of names or globs, such as 'CPU,throughput' or 'GSLB*'; 'all' means every graph.
@@ -1252,7 +1266,7 @@ def get_api_info() -> str:
 
 
 @mcp.tool(annotations=READS)
-def search_qkview_logs(qkview_id: str = "", search_term: str = "", path_filter: str = "var/log/", regex: bool = False, case_sensitive: bool = False, max_matches: int = 500, max_file_mb: int = 20) -> str:
+def search_qkview_logs(qkview_id: str, search_term: str = "", path_filter: str = "var/log/", regex: bool = False, case_sensitive: bool = False, max_matches: int = 500, max_file_mb: int = 20) -> str:
     """Search the log files of a QKView and return matching lines as path:line_number:text, with counts per file.
 
     path_filter picks the files: a part of the path, such as 'var/log/audit', or a glob, such as 'var/log/tmm*'.
