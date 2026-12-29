@@ -7,10 +7,11 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 > Changes in this fork:
 > - Runs natively on macOS from a virtual environment instead of Docker
 > - `get_qkview_file`, `search_qkview_logs`, `list_qkview_files`, `get_command_output` and `get_api_info` are fixed and extended with filters and paging
-> - Original QKViews and PDF diagnostics are saved to disk, and uploads are limited to one folder
+> - Original QKViews and diagnostics reports are saved to disk, and uploads are limited to one folder
 > - `download_qkview_file` saves single files from a QKView to disk
 > - `delete_all_qkviews` needs a confirmation
 > - `list_qkviews` has filters and paging
+> - `get_qkview_diagnostics` returns a short list with filters and paging, and replaces `get_diagnostics_hits` and `get_diagnostics_misses`
 > - `get_qkview_graphs` shows the iHealth graphs and saves them as PNG
 > - `get_qkview_overview` replaces the five `/bigip` tools (`get_bigip_info`, `get_bigip_slot_info`, `get_hardware_info`, `get_software_info`, `get_license_info`), because iHealth answers 404 to all `/bigip` requests
 >
@@ -29,9 +30,8 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 - **update_qkview_metadata** - Update description, visibility, and case numbers
 
 ### QKView Diagnostics
-- **get_qkview_diagnostics** - Get all diagnostics with format options (JSON, XML, PDF, CSV)
-- **get_diagnostics_hits** - Get only issues found
-- **get_diagnostics_misses** - Get only passed checks
+- **get_qkview_diagnostics** - List issues found or passed checks, filtered by importance or text, or show one diagnostic in full
+- **download_diagnostics_report** - Save the diagnostics report to disk as PDF or CSV
 
 ### QKView Files
 - **list_qkview_files** - List all files in a QKView
@@ -118,7 +118,9 @@ Once configured, you can ask Claude to interact with F5 iHealth:
 > "Upload the QKView file at /path/to/qkview.tar.gz to iHealth"
 
 ### Get Diagnostics
-> "Get the diagnostic hits for QKView ID 12345678"
+> "Show the critical and high diagnostics of QKView 12345678"
+
+> "Save the diagnostics of QKView 12345678 as PDF"
 
 ### Check System Info
 > "What's the BIG-IP software version in QKView 12345678?"

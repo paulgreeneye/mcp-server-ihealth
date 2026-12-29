@@ -574,49 +574,130 @@ def update_qkview_metadata(qkview_id: str = "", description: str = "", visible_i
 # QKView Diagnostics Tools
 # ============================================================================
 
-@mcp.tool(annotations=SAVES_FILES)
-def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "", output_format: str = "json") -> str:
-    """Get diagnostics for a QKView. Set diagnostic_set to 'hit' for issues found or 'miss' for passed checks. A PDF is saved to disk."""
+IMPORTANCE_LEVELS = ("critical", "high", "medium", "low", "info")
+
+
+def as_list(value, key: str) -> list:
+    """Return the items of an iHealth list, which comes as [...], {key: [...]}, {key: {...}} or null."""
+    if isinstance(value, dict):
+        value = value.get(key)
+    if isinstance(value, dict):
+        return [value]
+    return value or []
+
+
+def read_diagnostics(qkview_id: str, diagnostic_set: str) -> list:
+    """Return the diagnostics of a QKView as flat records, the most important first."""
+    reply = read_json(f"/qkviews/{qkview_id}/diagnostics?set={diagnostic_set}")
+    records = []
+    for item in as_list(reply.get("diagnostics"), "diagnostic"):
+        results = item.get("results") or {}
+        fixed_in = [
+            ".".join(str(release.get(part, 0)) for part in ("major", "minor", "maintenance", "point"))
+            + (f" {release['fix']}" if release.get("fix") else "")
+            for release in as_list(item.get("fixedInVersions"), "version")
+        ]
+        records.append({
+            "name": item.get("name") or results.get("h_name") or "",
+            "importance": str((item.get("run_data") or {}).get("h_importance") or "").lower(),
+            "header": results.get("h_header") or "",
+            "summary": results.get("h_summary") or "",
+            "action": results.get("h_action") or "",
+            "articles": [entry.get("id") for entry in as_list(results.get("solution"), "solution") if entry.get("id")],
+            "article_urls": [entry.get("value") for entry in as_list(results.get("solution"), "solution") if entry.get("value")],
+            "cves": as_list(results.get("h_cve_ids"), "h_cve_id"),
+            "fixed_in": fixed_in,
+            "output": item.get("output"),
+        })
+    rank = {level: position for position, level in enumerate(IMPORTANCE_LEVELS)}
+    return sorted(records, key=lambda record: rank.get(record["importance"], len(rank)))
+
+
+@mcp.tool(annotations=READS)
+def get_qkview_diagnostics(qkview_id: str = "", diagnostic_set: str = "hit", importance: str = "", search: str = "", name: str = "", limit: int = 50, offset: int = 0) -> str:
+    """List the diagnostics of a QKView, the most important first, or show one of them in full.
+
+    diagnostic_set is 'hit' for issues that were found or 'miss' for checks that passed.
+    importance keeps some levels: critical, high, medium, low or info, separated by commas, such as 'critical,high'.
+    search keeps diagnostics with this text in the name, header, summary, F5 article or CVE. Case is ignored.
+    The list has the name, importance, header, F5 articles and CVEs. For the summary, recommended action, fixed versions
+    and evidence from the QKView pass the name of one diagnostic, such as 'D000161728'; then the filters are ignored.
+    by_importance counts all matches, and next_offset is there if limit cut the list."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
-    endpoint = f"/qkviews/{qkview_id}/diagnostics"
-    if diagnostic_set in ["hit", "miss"]:
-        endpoint += f"?set={diagnostic_set}"
-    format_map = {
-        "json": "application/vnd.f5.ihealth.api+json",
-        "xml": "application/vnd.f5.ihealth.api+xml",
-        "pdf": "application/pdf",
-        "csv": "text/csv"
+    if not qkview_id.isdigit():
+        return "Error: qkview_id must be a number"
+    if diagnostic_set not in ("hit", "miss"):
+        return "Error: diagnostic_set must be 'hit' or 'miss'"
+    levels = [level.strip().lower() for level in importance.split(",") if level.strip()]
+    if any(level not in IMPORTANCE_LEVELS for level in levels):
+        return f"Error: importance must be one or more of {', '.join(IMPORTANCE_LEVELS)}, separated by commas"
+    if limit < 1 or offset < 0:
+        return "Error: limit must be at least 1 and offset must not be negative"
+    logger.info(f"Getting diagnostics for QKView: {qkview_id}, set: {diagnostic_set}")
+    try:
+        records = read_diagnostics(qkview_id, diagnostic_set)
+    except (QKViewError, ValueError) as e:
+        return f"Error: {str(e)}"
+
+    if name.strip():
+        found = [record for record in records if record["name"].lower() == name.strip().lower()]
+        if not found:
+            other = "miss" if diagnostic_set == "hit" else "hit"
+            return (f"Error: No diagnostic '{name}' in the '{diagnostic_set}' set. Try diagnostic_set='{other}', "
+                    f"or search for a part of its name.")
+        return format_response(without_empty({key: value for key, value in found[0].items() if key != "articles"}))
+
+    if levels:
+        records = [record for record in records if record["importance"] in levels]
+    if search.strip():
+        wanted = search.strip().lower()
+        records = [
+            record for record in records
+            if wanted in " ".join([record["name"], record["header"], record["summary"],
+                                   *record["articles"], *record["cves"]]).lower()
+        ]
+    page = records[offset:offset + limit]
+    counts = {level: sum(record["importance"] == level for record in records) for level in IMPORTANCE_LEVELS}
+    reply = {
+        "diagnostic_set": diagnostic_set,
+        "total": len(records),
+        "by_importance": {level: count for level, count in counts.items() if count},
+        "diagnostics": [
+            without_empty({
+                "name": record["name"],
+                "importance": record["importance"],
+                "header": record["header"],
+                "articles": ", ".join(record["articles"]),
+                "cves": ", ".join(record["cves"]),
+            })
+            for record in page
+        ],
     }
-    accept_type = format_map.get(output_format.lower(), "application/vnd.f5.ihealth.api+json")
-    logger.info(f"Getting diagnostics for QKView: {qkview_id}, set: {diagnostic_set}, format: {output_format}")
-    if output_format.lower() == "pdf":
-        if not qkview_id.isdigit():
-            return "Error: qkview_id must be a number"
-        suffix = f"-{diagnostic_set}" if diagnostic_set in ["hit", "miss"] else ""
-        return save_to_disk(endpoint, accept_type, f"{qkview_id}-diagnostics{suffix}.pdf")
-    result = make_api_request("GET", endpoint, accept_type=accept_type)
-    return format_response(result)
+    if offset + len(page) < len(records):
+        reply["next_offset"] = offset + len(page)
+    return format_response(reply)
 
 
-@mcp.tool(annotations=READS)
-def get_diagnostics_hits(qkview_id: str = "") -> str:
-    """Get only the diagnostic hits (issues found) for a QKView."""
+@mcp.tool(annotations=SAVES_FILES)
+def download_diagnostics_report(qkview_id: str = "", report_format: str = "pdf", diagnostic_set: str = "hit") -> str:
+    """Save the full diagnostics report of a QKView as a PDF or CSV file for the user.
+
+    report_format is 'pdf' or 'csv'. diagnostic_set is 'hit' for issues that were found or 'miss' for passed checks.
+    The file goes to ~/Downloads or to F5_IHEALTH_QKVIEW_DIR. To read diagnostics use get_qkview_diagnostics."""
     if not qkview_id:
         return "Error: qkview_id parameter is required"
-    logger.info(f"Getting diagnostic hits for QKView: {qkview_id}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/diagnostics?set=hit")
-    return format_response(result)
-
-
-@mcp.tool(annotations=READS)
-def get_diagnostics_misses(qkview_id: str = "") -> str:
-    """Get only the diagnostic misses (passed checks) for a QKView."""
-    if not qkview_id:
-        return "Error: qkview_id parameter is required"
-    logger.info(f"Getting diagnostic misses for QKView: {qkview_id}")
-    result = make_api_request("GET", f"/qkviews/{qkview_id}/diagnostics?set=miss")
-    return format_response(result)
+    if not qkview_id.isdigit():
+        return "Error: qkview_id must be a number"
+    if diagnostic_set not in ("hit", "miss"):
+        return "Error: diagnostic_set must be 'hit' or 'miss'"
+    accept_types = {"pdf": "application/pdf", "csv": "text/csv"}
+    extension = report_format.strip().lower()
+    if extension not in accept_types:
+        return "Error: report_format must be 'pdf' or 'csv'"
+    logger.info(f"Downloading {extension} diagnostics of QKView: {qkview_id}, set: {diagnostic_set}")
+    return save_to_disk(f"/qkviews/{qkview_id}/diagnostics?set={diagnostic_set}", accept_types[extension],
+                        f"{qkview_id}-diagnostics-{diagnostic_set}.{extension}")
 
 
 # ============================================================================
