@@ -985,7 +985,11 @@ OVERVIEW_COMMANDS = {
     "license": "show /sys license detail",
     "sync": "show /cm sync-status",
     "failover": "show /cm failover-status",
+    "db": "list /sys db all-properties",
 }
+
+# Extra memory of the Linux host in MB (provision.extramb), named as in the Configuration utility. See F5 article K26427018
+MANAGEMENT_LEVELS = {0: "Small", 200: "Medium", 500: "Large"}
 
 
 def without_empty(value):
@@ -1032,6 +1036,15 @@ def find_field(text: str, label: str) -> str:
     """Return the value of the first 'label   value' line of a tmsh output."""
     match = re.search(rf"^[ \t]*{re.escape(label)}[ \t]{{2,}}(\S.*?)[ \t]*$", text, re.MULTILINE)
     return match.group(1) if match else ""
+
+
+def management_level(db_text: str) -> str:
+    """Return the Management provisioning: Small, Medium, Large or Manual(<MB>), or '' if the QKView does not have it."""
+    match = re.search(r'^sys db provision\.extramb \{[^}]*?^[ \t]+value "?(\d+)"?[ \t]*$', db_text, re.MULTILINE)
+    if not match:
+        return ""
+    extra_mb = int(match.group(1))
+    return MANAGEMENT_LEVELS.get(extra_mb, f"Manual({extra_mb})")
 
 
 def parse_cm_status(text: str) -> dict:
@@ -1084,6 +1097,7 @@ def build_overview(qkview_id: str, overview: dict, metadata: dict, commands: dic
     diagnostics = overview.get("diagnosticOverview") or {}
     upload = metadata.get("upload") or {}
     hardware, version, license_text = (commands.get(key, "") for key in ("hardware", "version", "license"))
+    management = management_level(commands.get("db", ""))
     system_section = hardware.partition("System Information")[2]
     return without_empty({
         "qkview": {
@@ -1169,7 +1183,7 @@ def build_overview(qkview_id: str, overview: dict, metadata: dict, commands: dic
             "licensed_on": find_field(license_text, "Licensed on"),
             "service_check_date": find_field(license_text, "Service Check Date"),
             "license_end_date": find_field(license_text, "License End Date"),
-            "modules": [
+            "modules": ([{"name": "Management (MGMT)", "provisioned": management}] if management else []) + [
                 {
                     "name": module.get("fullName") or module.get("name"),
                     "licensed": module.get("licensed"),
@@ -1193,7 +1207,8 @@ def get_qkview_overview(qkview_id: str) -> str:
 
     Covers hostname, platform, serial numbers, uptime, software version, hotfixes and upgrade options, end of life dates,
     number of diagnostic hits by severity, HA sync and failover status, configuration totals, licensed and provisioned
-    modules, and the QKView file itself. Fields without data are left out, and so are modules that are neither licensed
+    modules, and the QKView file itself. The first module is Management (MGMT), which needs no license: Small, Medium
+    and Large are 0, 200 and 500 MB of extra host memory (provision.extramb), Manual(2048) is any other value in MB. Fields without data are left out, and so are modules that are neither licensed
     nor provisioned. For full hardware or license details use get_command_output with 'show /sys hardware' or
     'show /sys license detail'."""
     if not qkview_id:

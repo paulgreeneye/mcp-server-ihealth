@@ -151,6 +151,26 @@ class SearchTest(unittest.TestCase):
         self.assertTrue(reply.endswith("audit-1-x\nvar/log/audit:2:HIT 1\nvar/log/audit-3-y"))
 
 
+class ManagementLevelTest(unittest.TestCase):
+    TEXT = ('sys db provision.afm.extramb {\n    default-value "0"\n    value "7"\n}\n'
+            'sys db provision.extramb {\n    default-value "0"\n    scf-config "true"\n    value "%s"\n'
+            '    value-range "integer min:0 max:8192"\n}\n'
+            'sys db provision.tomcat.extramb {\n    default-value "0"\n    value "9"\n}\n')
+
+    def test_levels(self):
+        for value, level in (("0", "Small"), ("200", "Medium"), ("500", "Large"), ("4096", "Manual(4096)")):
+            self.assertEqual(server.management_level(self.TEXT % value), level)
+
+    def test_unknown_is_not_small(self):
+        self.assertEqual(server.management_level(""), "")
+        self.assertEqual(server.management_level(self.TEXT.replace("provision.extramb", "provision.other")), "")
+
+    def test_overview(self):
+        modules = server.build_overview("1", {}, {}, {"db": self.TEXT % "500"})["license"]["modules"]
+        self.assertEqual(modules, [{"name": "Management (MGMT)", "provisioned": "Large"}])
+        self.assertNotIn("license", server.build_overview("1", {}, {}, {}))
+
+
 class SchemaTest(unittest.TestCase):
     def test_qkview_id_is_required(self):
         tools = [tool for tool in asyncio.run(server.mcp.list_tools()) if "qkview_id" in tool.inputSchema["properties"]]

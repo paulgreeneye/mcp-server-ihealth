@@ -44,7 +44,7 @@ A production-ready Model Context Protocol (MCP) server that provides tools for i
 - **get_command_output** - Get output of a specific command
 
 ### System Overview
-- **get_qkview_overview** - Get the main facts about the system in one call, like the Status page of the iHealth website: platform, software version and upgrade options, diagnostic counts, HA status, configuration totals, licensed and provisioned modules
+- **get_qkview_overview** - Get the main facts about the system in one call, like the Status page of the iHealth website: platform, software version and upgrade options, diagnostic counts, HA status, configuration totals, licensed and provisioned modules with the Management (MGMT) provisioning
 
 ### Graphs
 - **get_qkview_graphs** - Show performance graphs (CPU, memory, throughput, connections and others) for 3 hours, 1, 7 or 30 days, and save them as PNG
